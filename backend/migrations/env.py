@@ -8,7 +8,7 @@ from app.database import BaseDbModel
 from app.extensions.migrations import is_core_object
 
 config = context.config
-config.set_main_option("sqlalchemy.url", settings.db_uri)
+config.set_main_option("sqlalchemy.url", settings.db_uri_for_configparser)
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

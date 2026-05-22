@@ -9,6 +9,7 @@ import logging
 
 import psycopg
 import psycopg.errors
+from psycopg.conninfo import make_conninfo
 
 from app.config import settings
 
@@ -19,13 +20,7 @@ def create_svix_db() -> None:
     if not settings.outgoing_webhooks_enabled:
         logger.info("Outgoing webhooks disabled — skipping svix database creation.")
         return
-    dsn = (
-        f"host={settings.db_host} "
-        f"port={settings.db_port} "
-        f"dbname={settings.db_name} "
-        f"user={settings.db_user} "
-        f"password={settings.db_password.get_secret_value()}"
-    )
+    dsn = make_conninfo("", **settings.db_connection_kwargs)
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             try:
