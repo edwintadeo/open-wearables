@@ -63,6 +63,17 @@ ALLOW_UNAUTHENTICATED=true ./deploy/gcp/deploy-cloud-run-api.sh
 CORS_ORIGINS='["https://sandtuari.fit","https://wearables.sandtuari.fit"]' ./deploy/gcp/deploy-cloud-run-api.sh
 ```
 
+`API_BASE_URL` builds the provider OAuth callback (`${API_BASE_URL}/api/v1/oauth/<provider>/callback`). It must match the callback registered with each provider (Withings, Polar...). If production still uses the Cloud Run `*.run.app` URL as callback, pass it explicitly instead of relying on the script default.
+
+### OAuth redirect allowlist
+
+Since the post-0.11.0 upstream releases (stage 2 below), `GET /api/v1/oauth/{provider}/authorize` requires credentials (API key, developer/SDK token or connect token) and validates `redirect_uri`:
+
+- `http(s)` redirects are matched by **origin** against `FRONTEND_URL` and `CORS_ORIGINS`.
+- Custom-scheme (mobile deep-link) redirects must be listed **exactly, without query string**, in `OAUTH_REDIRECT_ALLOWLIST` (comma-separated).
+
+The script default covers the Companion mobile app (`santuaricore`, `sandtuarihcdiagnostic`, `sandtuarihcpreview` returning to `/dispositivos`). Add new app schemes or return paths there before shipping them.
+
 ## Cloud SQL
 
 The app supports Cloud SQL Unix sockets through:
@@ -113,3 +124,19 @@ Before enabling provider OAuth:
 - Set `API_BASE_URL=https://wearables.sandtuari.fit`.
 - Register exact OAuth callback URLs with each provider.
 - Implement Sandtuari-side patient consent gate.
+
+## Upgrading from the May 2026 fork (0.5.x)
+
+Production was deployed from `sandtuari-connect` (upstream 0.5.2). Upstream migrations force a **two-stage** upgrade and the schema change is **not reversible** (migration `6c49f0f8fba2` has no downgrade):
+
+1. **Back up Cloud SQL** (on-demand backup) before touching anything. Restoring it is the only rollback.
+2. **Stage 1:** deploy API, worker and beat built from upstream tag `0.11.0` plus the two Cloud Run commits of this branch. Startup runs migrations and enqueues the aggregate backfill.
+3. Wait until the worker finishes the backfill: `data_migration` must contain `aggregate_backfill:history_recent` and `aggregate_backfill:history_all` rows (they are written only when a backfill run completes cleanly).
+4. **Stage 2:** deploy this branch (latest upstream). Migration `020b44b2a5a2` aborts with a `RuntimeError` if stage 1 backfill has not completed while `series_sample` has data.
+
+Behaviour changes to check after the upgrade:
+
+- Series type `energy` is renamed to `active_energy`; consumers querying `energy` must be updated.
+- OAuth `authorize` requires credentials and a valid `redirect_uri` (see above).
+- Withings is now the upstream implementation (pagination, Notify webhooks, workouts); `WITHINGS_WEBHOOK_TOKEN` is optional.
+- The developer portal frontend is now SvelteKit/Bun. It reads `VITE_API_URL` at runtime; the Sandtuari branding must be re-applied on top of it.
