@@ -4,13 +4,14 @@
 	import EmptyState from '$lib/components/ui/EmptyState.svelte';
 	import PairingShell from '$lib/components/pairing/PairingShell.svelte';
 	import ProviderChoice from '$lib/components/pairing/ProviderChoice.svelte';
+	import { BRAND_NAME } from '$lib/config/brand';
 	import type { ActionData, PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
 </script>
 
 <svelte:head>
-	<title>Connect a device · Open Wearables</title>
+	<title>Connect a device · {BRAND_NAME}</title>
 </svelte:head>
 
 <PairingShell title="Connect a device" lead="Choose where your health data should come from.">

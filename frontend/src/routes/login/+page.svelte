@@ -15,7 +15,7 @@
 	const submit = createSubmitFlag(undefined, { reset: true });
 </script>
 
-<PublicPage title="Sign in" description="Use your Open Wearables developer account.">
+<PublicPage title="Sign in" description="Use your Sandtuari Connect account.">
 	<!-- Works without JS; enhance only avoids the full page reload. -->
 	<form method="POST" class="flex flex-col gap-4" use:enhance={submit.enhance}>
 		{#if form?.message}

@@ -54,13 +54,13 @@
 
 	--ow-background: light-dark(#ffffff, #000000); /* surface-1 */
 	/* White panels on a surface-2 page; dark is one black page. */
-	--ow-page: light-dark(#f7f8fa, #000000); /* surface-2 */
+	--ow-page: light-dark(#f8f5f0, #000000); /* surface-2; Sandtuari cream */
 	--ow-card: light-dark(#ffffff, #000000); /* surface-1 */
-	--ow-surface: light-dark(#f7f8fa, #1a1a1a); /* surface-2 */
+	--ow-surface: light-dark(#f8f5f0, #1a1a1a); /* surface-2; Sandtuari cream */
 	--ow-surface-muted: light-dark(#ebeef2, #2c2c2c); /* surface-3 */
 	--ow-surface-hover: light-dark(#dfe2e6, #545454); /* surface-4 */
 	--ow-surface-strong: light-dark(#c6c8cc, #545454); /* surface-5 */
-	--ow-foreground: light-dark(#000000, #ffffff); /* ink-1 */
+	--ow-foreground: light-dark(#153f45, #ffffff); /* ink-1; Sandtuari teal */
 	--ow-secondary-foreground: light-dark(#414141, #c6c8cc); /* ink-2 */
 	/* ink-3 is #747678: 4.3:1 on surface-2, where the design sets table column
 	   headers, and 3.9:1 on surface-3. */
@@ -69,10 +69,12 @@
 	--ow-border-subtle: light-dark(#ebeef2, #414141); /* line-2 */
 
 	/* ink-brand. Dark keeps the design's earlier #7598ea: its current #2353c4 is 2.6:1 on a dark card. */
-	--ow-primary: light-dark(#2353c4, #7598ea);
-	--ow-primary-soft: light-dark(#7598ea, #7598ea); /* surface-assets-blue-300 */
-	--ow-inverted: light-dark(#2c2c2c, #f7f8fa); /* surface-inverted-1 */
-	--ow-inverted-hover: light-dark(#414141, #ebeef2); /* surface-inverted-2 */
+	/* Sandtuari gold. Light is darkened from the brand #a17f36 (3.8:1 on white) to
+	   #7d5f20 (6:1); dark uses the brand's lighter #c9ae6a (9.8:1 on black). */
+	--ow-primary: light-dark(#7d5f20, #c9ae6a);
+	--ow-primary-soft: light-dark(#c9ae6a, #c9ae6a); /* Sandtuari light gold */
+	--ow-inverted: light-dark(#153f45, #f7f8fa); /* surface-inverted-1; Sandtuari teal */
+	--ow-inverted-hover: light-dark(#1e535b, #ebeef2); /* surface-inverted-2 */
 	--ow-inverted-foreground: light-dark(#ffffff, #000000); /* ink-inverted */
 
 	/* green-700 and orange-700 are 4.2:1 and 3.2:1 as small text on their own 10%

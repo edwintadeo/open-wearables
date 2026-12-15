@@ -68,7 +68,7 @@
 				title={data.narrowed ? 'No scores match these filters' : 'No scores recorded'}
 				description={data.narrowed
 					? 'Widen the period, or choose every category.'
-					: 'Scores come from the providers that compute them, and from Open Wearables itself.'}
+					: 'Scores come from the providers that compute them, and from Sandtuari Connect itself.'}
 			/>
 		</Card>
 	{:else}

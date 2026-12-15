@@ -1,12 +1,13 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import { BRAND_NAME } from '$lib/config/brand';
 	import Wordmark from './Wordmark.svelte';
 
 	let { title, description, children }: { title: string; description: string; children: Snippet } =
 		$props();
 </script>
 
-<svelte:head><title>{title} · Open Wearables</title></svelte:head>
+<svelte:head><title>{title} · {BRAND_NAME}</title></svelte:head>
 
 <!-- The pages reached without an account: signing in, and joining a team. -->
 <main class="flex min-h-dvh flex-col justify-center px-5 py-10">

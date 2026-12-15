@@ -5,6 +5,7 @@
 	import { ICON } from '$lib/components/ui/icon';
 	import LinkButton from '$lib/components/ui/LinkButton.svelte';
 	import PairingShell from '$lib/components/pairing/PairingShell.svelte';
+	import { BRAND_NAME } from '$lib/config/brand';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
@@ -13,7 +14,7 @@
 </script>
 
 <svelte:head>
-	<title>{data.connected ? 'Connected' : 'Not connected'} · Open Wearables</title>
+	<title>{data.connected ? 'Connected' : 'Not connected'} · {BRAND_NAME}</title>
 </svelte:head>
 
 <PairingShell
