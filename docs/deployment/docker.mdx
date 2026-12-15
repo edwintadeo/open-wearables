@@ -5,6 +5,12 @@ description: "Run Open Wearables in production from the published Docker images"
 
 ## Published images
 
+For an existing Sandtuari Connect installation on Cloud Run, use the staged upgrade
+procedure in `deploy/gcp/README.md` in the repository instead. Do not start a
+newer API image against the shared instance for a preview: it runs migrations
+at startup. The Cloud Run scripts check routing and OAuth configuration without
+deploying unless the operator explicitly approves the maintenance window.
+
 Open Wearables publishes two production images to Docker Hub:
 
 | Image | Service | Port |
