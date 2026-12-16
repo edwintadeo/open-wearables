@@ -57,6 +57,28 @@ Not imported today: sleep score, ECG, segmental body composition, visceral fat, 
 Withings defaults to **pull** rather than webhooks, unlike Oura. Enabling webhooks (**Enable webhooks (optional)** below) requires a publicly reachable HTTPS callback URL up front - there's no way to defer that requirement the way polling lets you.
 </Note>
 
+### Daily activity integrity in pull mode
+
+The hourly pull reads changes using [Withings lastupdate](https://developer.withings.com/developer-guide/v3/tutorials/how-to-compute-lastupdate/).
+Each connection has its own activity checkpoint. The first request covers modifications from the preceding 30 days.
+The next request replays the last processed second so tied updates are not lost. Date filters are never mixed with
+the modification filter. An additional calendar request audits the previous 7 dates once per UTC day and the previous
+30 dates on the first run and every 7 days thereafter. The longer audit includes the shorter one. These checks do
+not expand intraday, sleep or body measurement requests.
+
+The connector keeps the newest Withings snapshot per local date, ignoring external tracker echoes. It verifies
+steps, distance and active energy before committing the checkpoint with the totals. A provider omission does not
+delete stored data. Invalid pages, conflicting snapshots, duplicate stored totals and failed writes leave the
+checkpoint unchanged for retry. A successful empty check is a heartbeat, not a zero-activity day.
+Explicit date-range imports and historical pulls do not advance the live cursor.
+
+Apply Alembic revision `84d602a53cfe` before starting the updated worker. Check logs for
+`action=activity_verified` and `action=activity_integrity`. Alerts include only categories and counts, with
+delivery through the existing error reporting integration when configured. Investigate `pull_overdue` after
+three polling intervals. A stopped scheduler cannot check itself; monitor scheduler runs independently.
+For `conflicting_snapshots`, `duplicate_stored_day`, `absent_at_provider` or `local_midnight_changed`,
+compare the provider's dates and sources before correcting history. Do not delete the original samples.
+
 ## What you need by the end
 
 - **App credentials**: Client ID + Client Secret from a Withings **Public API integration** application

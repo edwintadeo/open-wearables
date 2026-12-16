@@ -12,6 +12,9 @@ stage=1
 if [[ -f backend/migrations/versions/2026_12_04_1200-020b44b2a5a2_series_sample_drop_is_daily_total.py ]]; then
   stage=2
 fi
+if [[ -f backend/migrations/versions/2026_12_16_1900-84d602a53cfe_activity_sync_state.py ]]; then
+  stage=3
+fi
 fail() {
   echo "STOP: $*" >&2; exit 1
 }
@@ -158,8 +161,13 @@ check_backup() {
     shasum -a 256 -c SHA256SUMS
     shasum -a 256 -c rehearsal.ok
     [[ -z $(find before -mmin +120 -print) ]] || fail "logical snapshot older than two hours"
-    local expected=6b11080054a0
-    if [[ $stage == 2 ]]; then expected=e9413ac05e3b; fi
+    local expected
+    case "$stage" in
+      1) expected=6b11080054a0 ;;
+      2) expected=e9413ac05e3b ;;
+      3) expected=56739737c41a ;;
+      *) fail "unknown migration stage" ;;
+    esac
     [[ $(cut -d'|' -f1 before) == "$expected" ]] || fail "snapshot does not match the starting schema"
     [[ $(psql -X -w -qAt -v ON_ERROR_STOP=1 -d open_wearables -c 'SELECT version_num FROM public.alembic_version') == "$expected" ]] ||
       fail "production schema changed"

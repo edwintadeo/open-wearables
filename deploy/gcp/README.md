@@ -62,7 +62,7 @@ worker first for the backfill. Keep beat and external refresh off until safe.
 All application processes keep third-party usage telemetry off.
 
 Use the exact reviewed commit of each stage. Set `OW_APPROVED_SHA` to its full SHA
-and `OW_MAINTENANCE` to `stage-1` or `stage-2` only for the approved window.
+and `OW_MAINTENANCE` to `stage-1`, `stage-2` or `stage-3` only for the approved window.
 Run `bash deploy/gcp/deploy-cloud-run-api.sh --apply`, then
 `bash deploy/gcp/deploy-cloud-run-workers.sh --apply`. The latter pins worker and
 beat to the API digest. Verify routing, a single scheduler, execution of background
@@ -81,6 +81,11 @@ jobs, provider callbacks and error logs. Traffic changes alone do not stop worke
   web and mobile OAuth returns, dates, source selection, steps, active energy, distance,
   sleep, weight and historical samples before resuming writes. Confirm that no
   service holds an old schema connection and that the refresh job succeeds.
+- **Stage 3**: Withings activity checkpoints. Require the completed stage 2
+  schema `56739737c41a` and fresh backups with a verified restore. Update the API
+  and background services only. Confirm `84d602a53cfe` and the new
+  `activity_sync_state` table before resuming the worker and beat. Verify
+  activity by date and source, then repeat the pull to check idempotence.
 
 ## Recovery
 

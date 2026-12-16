@@ -166,7 +166,9 @@ def _walk_pages(
             api_base_url=api_base_url,
         )
         yield body
-        if not body.get("more"):
+        if action == "getactivity" and body.get("more", 0) not in (0, 1, "0", "1"):
+            raise WithingsPaginationError(action, "invalid pagination flag")
+        if not body.get("more") or (action == "getactivity" and body.get("more") == "0"):
             return
         next_offset = int(body.get("offset") or 0)
         if next_offset <= offset:
@@ -220,6 +222,8 @@ def paginate(
     ):
         if page == 0:
             envelope = {key: value for key, value in body.items() if key != list_key}
+        if action == "getactivity" and not isinstance(body.get(list_key), list):
+            raise WithingsPaginationError(action, "missing or invalid activity list")
         collected.extend(body.get(list_key, []) or [])
     return PaginatedResult(collected, envelope)
 

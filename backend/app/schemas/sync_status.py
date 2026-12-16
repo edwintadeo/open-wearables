@@ -146,6 +146,7 @@ class SyncRunContext(BaseModel):
     run_id: str
     source: SyncSource
     scope: SyncScope
+    unbounded_live_pull: bool = False
 
     def as_payload(self) -> dict[str, str]:
         return {"run_id": self.run_id, "source": str(self.source), "scope": str(self.scope)}

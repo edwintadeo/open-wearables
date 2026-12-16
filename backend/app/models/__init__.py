@@ -1,3 +1,4 @@
+from .activity_sync_state import ActivitySyncState
 from .api_key import ApiKey
 from .application import Application
 from .archival_setting import ArchivalSetting
@@ -40,6 +41,7 @@ DETAIL_MODELS: dict[DetailType, type[EventRecordDetail]] = {
 }
 
 __all__ = [
+    "ActivitySyncState",
     "ApiKey",
     "Application",
     "ArchivalSetting",

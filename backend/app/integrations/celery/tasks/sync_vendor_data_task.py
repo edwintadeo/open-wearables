@@ -282,7 +282,14 @@ def sync_vendor_data(
                 # Set here, not earlier: the skip paths above must not leave it set.
                 run_context = ExitStack()
                 run_context.enter_context(
-                    sync_run_context(SyncRunContext(run_id=run_id, source=sync_source, scope=sync_scope))
+                    sync_run_context(
+                        SyncRunContext(
+                            run_id=run_id,
+                            source=sync_source,
+                            scope=sync_scope,
+                            unbounded_live_pull=not is_historical and start_date is None and end_date is None,
+                        )
+                    )
                 )
                 try:
                     # Inside the try: the finally below is what stops the renewal thread.
@@ -377,6 +384,7 @@ def sync_vendor_data(
                             )
 
                     # Sync 247 data (sleep, recovery, activity) and SAVE to database
+                    activity_ok = provider_name != "withings"
                     if hasattr(strategy, "data_247") and strategy.data_247:
                         # Determine if this is first sync (for API compatibility with providers)
                         is_first_sync = connection.last_synced_at is None
@@ -402,6 +410,15 @@ def sync_vendor_data(
                             # An all-failed run is a failure, not an empty success: every data
                             # type the provider attempted raised (expired token, unlinked account).
                             summary_247 = results_247.summary().model_dump(mode="json")
+                            if provider_name == "withings":
+                                activity = results_247.outcomes.get("activity")
+                                activity_ok = bool(
+                                    activity
+                                    and activity.attempted
+                                    and not activity.error_codes
+                                    and not activity.truncated
+                                    and not activity.skipped
+                                )
                             provider_result.params["data_247"] = summary_247
                             pull_inserted += results_247.inserted
                             pull_updated += results_247.updated
@@ -442,7 +459,32 @@ def sync_vendor_data(
                                 )
                             )
 
-                    if not is_historical:
+                    if not activity_ok:
+                        provider_result.success = False
+                        if not any(
+                            o.native_type in {"activity", "data_247"} and o.status == SyncStatus.FAILED
+                            for o in data_type_outcomes
+                        ):
+                            data_type_outcomes = [o for o in data_type_outcomes if o.native_type != "activity"]
+                            data_type_outcomes.append(
+                                DataTypeOutcome(
+                                    data_type="activity",
+                                    kind=DataTypeKind.TASK,
+                                    native_type="activity",
+                                    status=SyncStatus.FAILED,
+                                    error_code="incomplete_activity",
+                                )
+                            )
+                        logger.warning(
+                            "Withings activity sync incomplete",
+                            provider=provider_name,
+                            action="activity_integrity",
+                            reason="pull_incomplete",
+                            alert=True,
+                        )
+                    elif not is_historical and (
+                        provider_name != "withings" or (start_date is None and end_date is None)
+                    ):
                         user_connection_repo.update_last_synced_at(db, connection)
 
                     if shared_token and connection.provider_user_id:
@@ -480,7 +522,7 @@ def sync_vendor_data(
 
                     result.providers_synced[provider_name] = provider_result
                     logger.info(
-                        "Successfully synced provider",
+                        "Provider pull finished",
                         provider=provider_name,
                         task="sync_vendor_data",
                         user_id=user_id,

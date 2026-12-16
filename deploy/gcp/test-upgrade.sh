@@ -126,9 +126,11 @@ OW_BACKUP_ID=1
 PGHOST=mock
 PGUSER=mock
 psql() { echo "$schema"; }
-for stage in 1 2; do
+[[ $stage == 3 ]]
+for stage in 1 2 3; do
   schema=6b11080054a0
   if [[ $stage == 2 ]]; then schema=e9413ac05e3b; fi
+  if [[ $stage == 3 ]]; then schema=56739737c41a; fi
   (
     cd "$test_dir"
     echo "$schema|1|1|2" >before
@@ -138,14 +140,16 @@ for stage in 1 2; do
   )
   backup_status=SUCCESSFUL
   check_backup
-  backup_status=RUNNING
-  set +e
-  (
+  for change in schema=unexpected stage=unknown backup_status=RUNNING; do
+    set +e
+    (
+      set -e
+      export "$change"
+      check_backup
+    ) >/dev/null 2>&1
+    rc=$?
     set -e
-    check_backup
-  ) >/dev/null 2>&1
-  rc=$?
-  set -e
-  [[ $rc -ne 0 ]]
+    [[ $rc -ne 0 ]]
+  done
 done
 echo "Mock traffic and backup gate tests passed."
