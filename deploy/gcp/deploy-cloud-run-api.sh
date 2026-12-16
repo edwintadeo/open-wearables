@@ -9,7 +9,7 @@ check_backup
 if [[ $stage == 2 ]]; then
   bash deploy/gcp/check-backfill.sh
 fi
-tag="$(git rev-parse HEAD)"
+tag=$(component_tag backend)
 image="$region-docker.pkg.dev/$project/open-wearables/$api:$tag"
 image=$(release_image backend "$image" --tag="$image")
 # Recheck after the build, before the first container can migrate the database.

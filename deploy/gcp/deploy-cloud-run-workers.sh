@@ -7,7 +7,8 @@ approve "$@"
 # Pin both processes to the already-promoted API digest, not a mutable tag.
 image=$(jq -er '.spec.template.spec.containers[0].image' <<<"$api_state")
 [[ $image =~ @sha256:[0-9a-f]{64}$ ]] || fail "API is not pinned to a digest"
-tag="$region-docker.pkg.dev/$project/open-wearables/$api:$(git rev-parse HEAD)"
+source_sha=$(component_tag backend)
+tag="$region-docker.pkg.dev/$project/open-wearables/$api:$source_sha"
 digest=$(gcloud artifacts docker images describe "$tag" --project="$project" \
   --format='value(image_summary.digest)')
 [[ "$image" == "${tag%:*}@$digest" ]] || fail "API is not running this commit"

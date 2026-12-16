@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$0")/upgrade-common.sh"
 test_dir=$(mktemp -d /tmp/ow-mock.XXXXXXXX)
 trap 'rm -r "$test_dir"' EXIT
-service=open-wearables-api
+service=open-wearables-frontend
 image="example@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 gcloud() {
   case "$1 $2 $3" in
@@ -102,6 +102,9 @@ mock_registry="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789
 if (release_image backend "$mock_tag") 2>/dev/null; then exit 1; fi
 unset OW_BUILD_ID
 echo "Prebuilt image checks passed."
+[[ $(component_tag backend) == "$(git rev-parse HEAD)" ]]
+if (OW_BUILD_SHA=bad component_tag backend) 2>/dev/null; then exit 1; fi
+bash deploy/gcp/test-paused-revision.sh
 mode=latest
 update_image "$service" "$image"
 test ! -e "$test_dir/routed"
