@@ -1,0 +1,311 @@
+@import 'tailwindcss';
+
+/* The design system's own files: Switzer (ITF Free Font License) in the two
+   weights the design allows, and Fragment Mono (SIL OFL) for taglines. */
+@font-face {
+	font-family: 'Switzer';
+	src: url('./lib/assets/fonts/Switzer-Regular.woff2') format('woff2');
+	font-weight: 400;
+	font-style: normal;
+	font-display: swap;
+}
+
+@font-face {
+	font-family: 'Switzer';
+	src: url('./lib/assets/fonts/Switzer-Medium.woff2') format('woff2');
+	font-weight: 500;
+	font-style: normal;
+	font-display: swap;
+}
+
+@font-face {
+	font-family: 'Fragment Mono';
+	src: url('./lib/assets/fonts/FragmentMono-Regular.woff2') format('woff2');
+	font-weight: 400;
+	font-style: normal;
+	font-display: swap;
+}
+
+/* Theme follows the OS by default; `light` or `dark` on <html>, set from the
+   theme cookie, wins. Every token is one light-dark() pair, which resolves
+   against the element's color-scheme, so the class only has to set that. */
+@custom-variant dark {
+	&:where(.dark, .dark *) {
+		@slot;
+	}
+	@media (prefers-color-scheme: dark) {
+		&:where(:root:not(.light), :root:not(.light) *) {
+			@slot;
+		}
+	}
+}
+
+/* ---------------------------------------------------------------------------
+   Tokens
+   ---------------------------------------------------------------------------
+   The Open Wearables design system's palette, named for what the dashboard
+   uses each for; the comment names the Figma variable. Where a Figma value
+   fails AA as we use it, ours differs and says why. The design is light only:
+   a dark value reuses the dark palette's colour for the closest role.
+   ------------------------------------------------------------------------- */
+
+:root {
+	--ow-radius: 0.625rem;
+
+	--ow-background: light-dark(#ffffff, #000000); /* surface-1 */
+	/* White panels on a surface-2 page; dark is one black page. */
+	--ow-page: light-dark(#f8f5f0, #000000); /* surface-2; Sandtuari cream */
+	--ow-card: light-dark(#ffffff, #000000); /* surface-1 */
+	--ow-surface: light-dark(#f8f5f0, #1a1a1a); /* surface-2; Sandtuari cream */
+	--ow-surface-muted: light-dark(#ebeef2, #2c2c2c); /* surface-3 */
+	--ow-surface-hover: light-dark(#dfe2e6, #545454); /* surface-4 */
+	--ow-surface-strong: light-dark(#c6c8cc, #545454); /* surface-5 */
+	--ow-foreground: light-dark(#153f45, #ffffff); /* ink-1; Sandtuari teal */
+	--ow-secondary-foreground: light-dark(#414141, #c6c8cc); /* ink-2 */
+	/* ink-3 is #747678: 4.3:1 on surface-2, where the design sets table column
+	   headers, and 3.9:1 on surface-3. */
+	--ow-muted-foreground: light-dark(#686a6c, #747678);
+	--ow-border: light-dark(#dfe2e6, #414141); /* line */
+	--ow-border-subtle: light-dark(#ebeef2, #414141); /* line-2 */
+
+	/* ink-brand. Dark keeps the design's earlier #7598ea: its current #2353c4 is 2.6:1 on a dark card. */
+	/* Sandtuari gold. Light is darkened from the brand #a17f36 (3.8:1 on white) to
+	   #7d5f20 (6:1); dark uses the brand's lighter #c9ae6a (9.8:1 on black). */
+	--ow-primary: light-dark(#7d5f20, #c9ae6a);
+	--ow-primary-soft: light-dark(#c9ae6a, #c9ae6a); /* Sandtuari light gold */
+	--ow-inverted: light-dark(#153f45, #f7f8fa); /* surface-inverted-1; Sandtuari teal */
+	--ow-inverted-hover: light-dark(#1e535b, #ebeef2); /* surface-inverted-2 */
+	--ow-inverted-foreground: light-dark(#ffffff, #000000); /* ink-inverted */
+
+	/* green-700 and orange-700 are 4.2:1 and 3.2:1 as small text on their own 10%
+	   tint, so both are darkened; red is red-800, as red-600 is 4.2:1 there. */
+	--ow-success: light-dark(#187a2c, #5cc16f);
+	--ow-warning: light-dark(#a55705, #ffb16c); /* dark: ink-assets-orange */
+	--ow-danger: light-dark(#b9372d, #f07a72);
+	/* red-600, the design's Destructive hover. */
+	--ow-danger-hover: light-dark(#c9463b, #f07a72);
+	--ow-danger-foreground: light-dark(#ffffff, #000000);
+	/* The paler fills of a status meter, beside primary-soft. */
+	--ow-success-soft: light-dark(#6ca578, var(--ow-success));
+	--ow-warning-soft: light-dark(#dc9c5d, var(--ow-warning));
+	--ow-danger-soft: light-dark(#d85c61, var(--ow-danger));
+
+	/* Initials avatars: identity, not meaning. Letters on a 15% tint of their own
+	   colour, darkened where needed to pass AA. Dark has one neutral avatar (AVATAR_TONE). */
+	--ow-avatar-blue: light-dark(#2353c4, var(--ow-secondary-foreground));
+	--ow-avatar-teal: light-dark(#017065, var(--ow-secondary-foreground));
+	--ow-avatar-orange: light-dark(#995002, var(--ow-secondary-foreground));
+	--ow-avatar-pink: light-dark(#a43786, var(--ow-secondary-foreground));
+	--ow-avatar-blue-tint: light-dark(#2353c426, var(--ow-surface-muted));
+	--ow-avatar-teal-tint: light-dark(#01706526, var(--ow-surface-muted));
+	--ow-avatar-orange-tint: light-dark(#99500226, var(--ow-surface-muted));
+	--ow-avatar-pink-tint: light-dark(#a4378626, var(--ow-surface-muted));
+
+	/* Categorical chart hues, in order. Dark reuses SERIES_TONES, the sixth
+	   wrapping round to the first as tones() does. */
+	--ow-chart-blue: light-dark(#5b82e0, var(--ow-primary));
+	--ow-chart-orange: light-dark(#ee9064, var(--ow-foreground));
+	--ow-chart-teal: light-dark(
+		#52bc97,
+		color-mix(in oklab, var(--ow-primary) 70%, var(--ow-surface))
+	);
+	--ow-chart-amber: light-dark(#e0a63c, var(--ow-muted-foreground));
+	--ow-chart-pink: light-dark(#e58fb3, var(--ow-secondary-foreground));
+	--ow-chart-green: light-dark(#62aa6c, var(--ow-primary));
+
+	/* shadow-focus: a 2px ring in ink-1, set off from the control by 2px. */
+	--ow-ring: var(--ow-foreground);
+}
+
+/* `inline` keeps the generated utilities pointing at the var rather than
+   baking in the resolved value, so a theme swap is a variable change. */
+@theme inline {
+	--color-background: var(--ow-background);
+	--color-page: var(--ow-page);
+	--color-card: var(--ow-card);
+	--color-surface: var(--ow-surface);
+	--color-surface-muted: var(--ow-surface-muted);
+	--color-surface-hover: var(--ow-surface-hover);
+	--color-surface-strong: var(--ow-surface-strong);
+	--color-foreground: var(--ow-foreground);
+	--color-secondary-foreground: var(--ow-secondary-foreground);
+	--color-muted-foreground: var(--ow-muted-foreground);
+	--color-border: var(--ow-border);
+	--color-border-subtle: var(--ow-border-subtle);
+
+	--color-primary: var(--ow-primary);
+	--color-primary-soft: var(--ow-primary-soft);
+	--color-inverted: var(--ow-inverted);
+	--color-inverted-hover: var(--ow-inverted-hover);
+	--color-inverted-foreground: var(--ow-inverted-foreground);
+
+	--color-success: var(--ow-success);
+	--color-warning: var(--ow-warning);
+	--color-danger: var(--ow-danger);
+	--color-danger-hover: var(--ow-danger-hover);
+	--color-danger-foreground: var(--ow-danger-foreground);
+	--color-success-soft: var(--ow-success-soft);
+	--color-warning-soft: var(--ow-warning-soft);
+	--color-danger-soft: var(--ow-danger-soft);
+
+	--color-avatar-blue: var(--ow-avatar-blue);
+	--color-avatar-teal: var(--ow-avatar-teal);
+	--color-avatar-orange: var(--ow-avatar-orange);
+	--color-avatar-pink: var(--ow-avatar-pink);
+	--color-avatar-blue-tint: var(--ow-avatar-blue-tint);
+	--color-avatar-teal-tint: var(--ow-avatar-teal-tint);
+	--color-avatar-orange-tint: var(--ow-avatar-orange-tint);
+	--color-avatar-pink-tint: var(--ow-avatar-pink-tint);
+
+	--color-chart-blue: var(--ow-chart-blue);
+	--color-chart-orange: var(--ow-chart-orange);
+	--color-chart-teal: var(--ow-chart-teal);
+	--color-chart-amber: var(--ow-chart-amber);
+	--color-chart-pink: var(--ow-chart-pink);
+	--color-chart-green: var(--ow-chart-green);
+
+	--color-ring: var(--ow-ring);
+
+	--font-sans: 'Switzer', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+	--font-mono: 'Fragment Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+
+	/* The design's text and heading steps on Tailwind's names: text-tiny is xs,
+	   text-small sm, text-regular base, h6 lg, h5 2xl, h4 3xl and h3 4xl. */
+	--text-xs--line-height: 1.5;
+	--text-sm--line-height: 1.5;
+	--text-lg--line-height: 1.4;
+	--text-2xl--line-height: 1.4;
+	--text-3xl: 2rem;
+	--text-3xl--line-height: 1.3;
+	--text-4xl: 2.5rem;
+	--text-4xl--line-height: 1.2;
+	--leading-tagline: 1.3;
+
+	/* radius/md is Tailwind's own md (6px); radius/lg and radius/xl are these. */
+	--radius-lg: var(--ow-radius);
+	--radius-xl: calc(var(--ow-radius) + 0.25rem);
+	/* 8px, between the two: the small selector chip and the tooltip bubble. */
+	--radius-chip: 0.5rem;
+
+	/* Elevation/S lifts a panel off the page, Elevation/XS a provider's logo tile.
+	   Dark has nothing to lift: page and panel are both black there. */
+	--shadow-elevation-s: 0 1px 2px #00000005, 0 4px 12px -2px #00000008;
+	--shadow-elevation-xs: 0 1px 3px #0a1a3b0f;
+	/* The phone's header over scrolling content, a dialog over the page, and a tooltip. */
+	--shadow-header: 0 4px 12px #0a1a3b0f;
+	--shadow-dialog: 0 16px 40px #0000001f;
+	--shadow-tooltip: 0 4px 12px #0000001f;
+
+	/* 200ms ease for colour, outline and hover, the design's first step. */
+	--default-transition-duration: 200ms;
+	--default-transition-timing-function: ease;
+
+	--animate-progress: progress 1.1s ease-in-out infinite;
+
+	@keyframes progress {
+		from {
+			transform: translateX(-100%);
+		}
+		to {
+			transform: translateX(300%);
+		}
+	}
+}
+
+@layer base {
+	* {
+		border-color: var(--ow-border);
+	}
+
+	html {
+		background-color: var(--ow-page);
+		color-scheme: light dark;
+	}
+
+	/* Native controls and scrollbars follow the chosen theme, not the OS. */
+	html.light {
+		color-scheme: light;
+	}
+
+	html.dark {
+		color-scheme: dark;
+	}
+
+	body {
+		background-color: var(--ow-page);
+		color: var(--ow-foreground);
+		-webkit-font-smoothing: antialiased;
+		/* Kills the ~300ms tap delay and the grey flash on tap in mobile Safari
+		   and Chrome. Both are a large part of why a web UI feels non-native. */
+		touch-action: manipulation;
+		-webkit-tap-highlight-color: transparent;
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--ow-ring);
+		outline-offset: 2px;
+	}
+
+	/* Every select draws its own chevron (SELECT in ui/field.ts). Here, not as a
+	   utility: a utility would outrank `base-select` below. */
+	select {
+		appearance: none;
+	}
+
+	/* The open list borrows the field's line, radius and type where `base-select`
+	   is supported (Chromium); elsewhere it stays the system picker. Keyboard,
+	   screen readers and form posts are the native select's either way. */
+	@supports (appearance: base-select) {
+		select,
+		::picker(select) {
+			appearance: base-select;
+		}
+
+		/* A base select lays its value out as a flex row from the top. */
+		select {
+			align-items: center;
+		}
+
+		/* The field keeps its drawn chevron, so the two modes look alike shut. */
+		select::picker-icon {
+			display: none;
+		}
+
+		::picker(select) {
+			margin-block: 4px;
+			padding: 4px;
+			max-block-size: min(20rem, 50dvh);
+			border: 1px solid var(--ow-border);
+			border-radius: var(--ow-radius);
+			background-color: var(--ow-background);
+			color: var(--ow-foreground);
+			box-shadow: var(--shadow-header);
+		}
+
+		option {
+			gap: 8px;
+			padding: 6px 8px;
+			border-radius: 6px;
+			transition: background-color 200ms ease;
+		}
+
+		/* The row under the pointer or the arrow keys is the highlight: an outline
+		   inside a 4px gutter would clip. */
+		option:hover,
+		option:focus-visible {
+			outline: none;
+			background-color: var(--ow-surface-muted);
+		}
+
+		option:checked {
+			font-weight: 500;
+		}
+
+		/* The tick trails the label, so the labels line up with the field's value. */
+		option::checkmark {
+			order: 1;
+			margin-inline-start: auto;
+			color: var(--ow-muted-foreground);
+		}
+	}
+}

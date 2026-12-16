@@ -10,16 +10,24 @@ Tests cover:
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from uuid import uuid4
+from uuid import UUID
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.models import DataPointSeries, DataSource
-from app.repositories.data_point_series_repository import DataPointSeriesRepository
-from app.schemas.enums import SeriesType
+from app.models import DataSource, SeriesSample, SeriesTypeDefinition, User
+from app.repositories.data_point_series_repository import (
+    Coverage,
+    DataPointSeriesRepository,
+    StoredWindow,
+    TypeCounts,
+    WriteCounts,
+)
+from app.schemas.enums import SeriesType, get_series_type_id
 from app.schemas.model_crud.activities import TimeSeriesQueryParams, TimeSeriesSampleCreate
-from tests.factories import DataSourceFactory, UserFactory
+from tests.factories import DataPointSeriesFactory, DataSourceFactory, UserFactory
+from tests.fixtures.healthkit_records import APPLE_WATCH_APP_ID
 
 
 class TestDataPointSeriesRepository:
@@ -28,7 +36,7 @@ class TestDataPointSeriesRepository:
     @pytest.fixture
     def series_repo(self) -> DataPointSeriesRepository:
         """Create DataPointSeriesRepository instance."""
-        return DataPointSeriesRepository(DataPointSeries)
+        return DataPointSeriesRepository(SeriesSample)
 
     def test_create_with_existing_mapping(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
         """Test creating a data point with an existing external mapping."""
@@ -38,7 +46,6 @@ class TestDataPointSeriesRepository:
         now = datetime.now(timezone.utc)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -52,7 +59,6 @@ class TestDataPointSeriesRepository:
         result = series_repo.create(db, sample_data)
 
         # Assert
-        assert result.id == sample_data.id
         assert result.data_source_id == mapping.id
         assert result.recorded_at == now
         assert result.value == Decimal("72.5")
@@ -61,7 +67,7 @@ class TestDataPointSeriesRepository:
 
         # Verify in database
         db.expire_all()
-        db_sample = series_repo.get(db, sample_data.id)
+        db_sample = db.get(SeriesSample, (result.data_source_id, result.series_type_definition_id, now))
         assert db_sample is not None
 
     def test_create_auto_creates_mapping(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
@@ -71,7 +77,6 @@ class TestDataPointSeriesRepository:
         now = datetime.now(timezone.utc)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="garmin",
             device_model="device456",
@@ -103,7 +108,6 @@ class TestDataPointSeriesRepository:
         mapping = DataSourceFactory(user=user)
 
         sample_data = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -133,7 +137,6 @@ class TestDataPointSeriesRepository:
 
         # Create first sample
         first_sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -143,11 +146,10 @@ class TestDataPointSeriesRepository:
             series_type=SeriesType.heart_rate,
         )
         result1 = series_repo.create(db, first_sample)
-        first_id = result1.id
+        first_key = (result1.data_source_id, result1.series_type_definition_id, result1.recorded_at)
 
         # Create duplicate sample with same mapping, series_type, and recorded_at
         duplicate_sample = TimeSeriesSampleCreate(
-            id=uuid4(),  # Different ID
             user_id=user.id,
             source="apple",
             device_model="watch123",
@@ -162,7 +164,7 @@ class TestDataPointSeriesRepository:
 
         # Assert - Should return the first record, not create a new one
         assert result2 is not None
-        assert result2.id == first_id  # Same ID as the first record
+        assert (result2.data_source_id, result2.series_type_definition_id, result2.recorded_at) == first_key
         assert result2.value == Decimal("72.5")  # Original value, not the duplicate's value
         assert result2.data_source_id == mapping.id
         assert result2.recorded_at == recorded_time
@@ -192,7 +194,6 @@ class TestDataPointSeriesRepository:
         # Create samples for device1
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -205,7 +206,6 @@ class TestDataPointSeriesRepository:
 
         # Create sample for device2
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device2",
@@ -234,11 +234,9 @@ class TestDataPointSeriesRepository:
         mapping = DataSourceFactory(user=user, source="apple", device_model="device1")
 
         now = datetime.now(timezone.utc)
-        sample_ids = []
 
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -247,8 +245,7 @@ class TestDataPointSeriesRepository:
                 value=70 + i,
                 series_type=SeriesType.heart_rate,
             )
-            result = series_repo.create(db, sample)
-            sample_ids.append(result.id)
+            series_repo.create(db, sample)
 
         query_params = TimeSeriesQueryParams(data_source_id=mapping.id)
 
@@ -271,7 +268,6 @@ class TestDataPointSeriesRepository:
         # Create heart rate samples
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -284,7 +280,6 @@ class TestDataPointSeriesRepository:
 
         # Create steps sample
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -325,7 +320,6 @@ class TestDataPointSeriesRepository:
         # Create samples at different times
         for dt in [two_days_ago, yesterday, now]:
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -365,7 +359,6 @@ class TestDataPointSeriesRepository:
 
         # Create samples for both providers
         sample1 = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="apple",
             device_model="device1",
@@ -377,7 +370,6 @@ class TestDataPointSeriesRepository:
         series_repo.create(db, sample1)
 
         sample2 = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user.id,
             source="garmin",
             device_model="device1",
@@ -410,7 +402,6 @@ class TestDataPointSeriesRepository:
 
         for dt in times:
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -460,7 +451,6 @@ class TestDataPointSeriesRepository:
 
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -490,7 +480,6 @@ class TestDataPointSeriesRepository:
         # Create samples at different times
         for i, dt in enumerate([two_days_ago, yesterday, yesterday + timedelta(seconds=1), now]):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -527,7 +516,6 @@ class TestDataPointSeriesRepository:
         for dt, count in dates_and_counts:
             for i in range(count):
                 sample = TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user.id,
                     source="apple",
                     device_model="device1",
@@ -548,53 +536,14 @@ class TestDataPointSeriesRepository:
         assert result[1] == 2  # Yesterday
         assert result[2] == 3  # Today
 
-    def test_get_count_by_series_type(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
-        """Test aggregating data point counts by series type."""
-        # Arrange
-        user = UserFactory()
-        mapping = DataSourceFactory(user=user)
-        now = datetime.now(timezone.utc)
-
-        # Create heart rate samples
-        for i in range(3):
-            sample = TimeSeriesSampleCreate(
-                id=uuid4(),
-                user_id=user.id,
-                source="apple",
-                device_model="device1",
-                data_source_id=mapping.id,
-                recorded_at=now + timedelta(seconds=i),
-                value=72,
-                series_type=SeriesType.heart_rate,
-            )
-            series_repo.create(db, sample)
-
-        # Create steps samples
-        for i in range(2):
-            sample = TimeSeriesSampleCreate(
-                id=uuid4(),
-                user_id=user.id,
-                source="apple",
-                device_model="device1",
-                data_source_id=mapping.id,
-                recorded_at=now + timedelta(seconds=i),
-                value=10000,
-                series_type=SeriesType.steps,
-            )
-            series_repo.create(db, sample)
-
+    def test_get_approximate_total_count(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        """The reltuples-based approximate count should return a non-negative integer."""
         # Act
-        results = series_repo.get_count_by_series_type(db)
+        result = series_repo.get_approximate_total_count(db)
 
         # Assert
-        counts_dict = dict(results)
-        from app.schemas.enums import get_series_type_id
-
-        hr_type_id = get_series_type_id(SeriesType.heart_rate)
-        steps_type_id = get_series_type_id(SeriesType.steps)
-
-        assert counts_dict.get(hr_type_id, 0) >= 3
-        assert counts_dict.get(steps_type_id, 0) >= 2
+        assert isinstance(result, int)
+        assert result >= 0
 
     def test_get_count_by_source(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
         """Test aggregating data point counts by source."""
@@ -608,7 +557,6 @@ class TestDataPointSeriesRepository:
         # Create samples for Apple
         for i in range(3):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="apple",
                 device_model="device1",
@@ -622,7 +570,6 @@ class TestDataPointSeriesRepository:
         # Create samples for Garmin
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user.id,
                 source="garmin",
                 device_model="device2",
@@ -654,7 +601,6 @@ class TestDataPointSeriesRepository:
         # Create samples for user1
         for i in range(2):
             sample = TimeSeriesSampleCreate(
-                id=uuid4(),
                 user_id=user1.id,
                 source="apple",
                 device_model="device1",
@@ -667,7 +613,6 @@ class TestDataPointSeriesRepository:
 
         # Create sample for user2
         sample = TimeSeriesSampleCreate(
-            id=uuid4(),
             user_id=user2.id,
             source="apple",
             device_model="device1",
@@ -688,3 +633,502 @@ class TestDataPointSeriesRepository:
         assert total_count == 2
         for _, data_source in results:
             assert data_source.user_id == user1.id
+
+    def test_bulk_create_reports_inserted_then_updated(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """bulk_create returns WriteCounts splitting new rows from in-place updates."""
+        user = UserFactory()
+        ts = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+        def sample(value: int) -> TimeSeriesSampleCreate:
+            return TimeSeriesSampleCreate(
+                user_id=user.id,
+                source="oura",
+                recorded_at=ts,
+                value=value,
+                series_type=SeriesType.steps,
+            )
+
+        # First write of this (data_source, series_type, recorded_at) → insert.
+        first = series_repo.bulk_create(db, [sample(1000)])
+        assert (first.inserted, first.updated) == (1, 0)
+        assert int(first) == 1
+
+        # Same key again → ON CONFLICT DO UPDATE → counted as an update, not a new row.
+        second = series_repo.bulk_create(db, [sample(2000)])
+        assert (second.inserted, second.updated) == (0, 1)
+        assert int(second) == 1
+
+    def test_bulk_create_stores_and_refreshes_window_seconds(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        ts = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+        def sample(window_seconds: int | None) -> TimeSeriesSampleCreate:
+            return TimeSeriesSampleCreate(
+                user_id=user.id,
+                source="garmin",
+                recorded_at=ts,
+                value=120,
+                series_type=SeriesType.steps,
+                window_seconds=window_seconds,
+            )
+
+        series_repo.bulk_create(db, [sample(None)])
+        series_repo.bulk_create(db, [sample(900)])
+
+        assert [row.window_seconds for row in db.query(SeriesSample).all()] == [900]
+
+    def test_bulk_create_empty_returns_zero_counts(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        """An empty batch writes nothing and reports zero inserted/updated."""
+        counts = series_repo.bulk_create(db, [])
+        assert (counts.inserted, counts.updated) == (0, 0)
+        assert int(counts) == 0
+
+    def test_bulk_create_large_batch(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        """A large batch inserts every row correctly in one call.
+
+        _insert_data_points writes via COPY, which has no per-statement bind-param
+        limit (unlike the old INSERT ... VALUES (...) it replaced), so this isn't
+        chasing a specific size threshold - just a sanity check that dedup/counting
+        stay correct at a scale well beyond the handful of rows other tests use.
+        """
+        user = UserFactory()
+        base = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        n = 10_000
+        samples = [
+            TimeSeriesSampleCreate(
+                user_id=user.id,
+                source="garmin",
+                recorded_at=base + timedelta(seconds=15 * i),
+                value=60 + (i % 40),
+                series_type=SeriesType.heart_rate,
+            )
+            for i in range(n)
+        ]
+
+        counts = series_repo.bulk_create(db, samples)
+        assert counts.inserted == n
+
+    def test_bulk_create_skips_rewriting_unchanged_duplicates(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """Re-writing an identical row must not physically touch it (verified via xmin)."""
+        # Arrange
+        user = UserFactory()
+        ts = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        sample = TimeSeriesSampleCreate(
+            user_id=user.id,
+            source="oura",
+            recorded_at=ts,
+            value=42,
+            series_type=SeriesType.steps,
+            data_source_id=None,
+        )
+
+        # Act
+        series_repo.bulk_create(db, [sample])
+        db.commit()
+        xmin_before = db.execute(text("SELECT xmin FROM series_sample WHERE recorded_at = :ts"), {"ts": ts}).scalar()
+
+        # Re-send the exact same row: same value, same everything -> conflicts, but
+        # nothing actually differs.
+        counts = series_repo.bulk_create(db, [sample])
+        db.commit()
+        xmin_after = db.execute(text("SELECT xmin FROM series_sample WHERE recorded_at = :ts"), {"ts": ts}).scalar()
+
+        # Assert
+        assert counts.updated == 1  # still reported as a conflict, per WriteCounts' contract
+        assert xmin_after == xmin_before  # but Postgres never actually rewrote the row
+
+    def test_bulk_create_still_updates_when_value_actually_changes(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """The no-op skip must not swallow genuine changes - only true duplicates."""
+        # Arrange
+        user = UserFactory()
+        ts = datetime(2099, 1, 2, tzinfo=timezone.utc)
+
+        def sample(value: int) -> TimeSeriesSampleCreate:
+            return TimeSeriesSampleCreate(
+                user_id=user.id,
+                source="oura",
+                recorded_at=ts,
+                value=value,
+                series_type=SeriesType.steps,
+                data_source_id=None,
+            )
+
+        # Act
+        series_repo.bulk_create(db, [sample(1000)])
+        db.commit()
+
+        series_repo.bulk_create(db, [sample(2000)])
+        db.commit()
+
+        # Assert
+        stored = db.query(SeriesSample.value).filter(SeriesSample.recorded_at == ts).scalar()
+        assert stored == 2000
+
+    def test_bulk_create_null_fields_round_trip_through_copy(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """external_id/zone_offset=None must survive COPY, not become
+        placeholder strings or fail to load - COPY has different NULL-encoding rules
+        than a parameterized query, so this is worth checking explicitly.
+        """
+        # Arrange
+        user = UserFactory()
+        sample = TimeSeriesSampleCreate(
+            user_id=user.id,
+            source="oura",
+            recorded_at=datetime(2099, 1, 3, tzinfo=timezone.utc),
+            value=Decimal("1.5"),
+            series_type=SeriesType.steps,
+            external_id=None,
+            zone_offset=None,
+            data_source_id=None,
+        )
+
+        # Act
+        series_repo.bulk_create(db, [sample])
+        db.commit()
+
+        # Assert
+        stored = db.query(SeriesSample).filter(SeriesSample.recorded_at == sample.recorded_at).one()
+        assert stored.external_id is None
+        assert stored.zone_offset is None
+        assert stored.value == Decimal("1.5")
+
+    def test_bulk_create_keeps_seven_places_past_the_old_column(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """Coordinates keep ~1 cm, a value past NUMERIC(10, 3) is stored, float noise is cut at seven places."""
+        # Arrange
+        user = UserFactory()
+        ts = datetime(2099, 1, 4, tzinfo=timezone.utc)
+        values = {
+            SeriesType.latitude: (52.229676, Decimal("52.229676")),
+            SeriesType.longitude: (-21.0122287, Decimal("-21.0122287")),
+            SeriesType.distance_walking_running: (20_412_345.5, Decimal("20412345.5")),
+            SeriesType.elevation: (0.1 + 0.2, Decimal("0.3")),
+        }
+        samples = [
+            TimeSeriesSampleCreate(
+                user_id=user.id, source="garmin", recorded_at=ts, value=value, series_type=series_type
+            )
+            for series_type, (value, _) in values.items()
+        ]
+
+        # Act
+        series_repo.bulk_create(db, samples)
+        db.commit()
+
+        # Assert
+        stored = dict(
+            db.query(SeriesSample.series_type_definition_id, SeriesSample.value).filter(
+                SeriesSample.recorded_at.in_({s.recorded_at for s in samples})
+            )
+        )
+        assert {series_type: stored[get_series_type_id(series_type)] for series_type in values} == {
+            series_type: expected for series_type, (_, expected) in values.items()
+        }
+
+
+class TestPerTypeWriteCounts:
+    """bulk_create reports per canonical series type, not per provider fetch task."""
+
+    @pytest.fixture
+    def series_repo(self) -> DataPointSeriesRepository:
+        return DataPointSeriesRepository(SeriesSample)
+
+    @staticmethod
+    def _sample(user_id: UUID, recorded_at: datetime, series_type: SeriesType) -> TimeSeriesSampleCreate:
+        return TimeSeriesSampleCreate(
+            user_id=user_id,
+            source="oura",
+            provider="oura",
+            recorded_at=recorded_at,
+            value=60,
+            series_type=series_type,
+        )
+
+    def test_breakdown_is_keyed_by_series_type_with_its_own_span(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+        counts = series_repo.bulk_create(
+            db,
+            [
+                self._sample(user.id, now, SeriesType.heart_rate),
+                self._sample(user.id, now + timedelta(hours=3), SeriesType.heart_rate),
+                self._sample(user.id, now + timedelta(hours=1), SeriesType.steps),
+            ],
+        )
+        db.commit()
+
+        assert set(counts.by_type) == {"heart_rate", "steps"}
+        assert counts.by_type["heart_rate"].inserted == 2
+        assert counts.by_type["heart_rate"].covered_start == now
+        assert counts.by_type["heart_rate"].covered_end == now + timedelta(hours=3)
+        assert counts.by_type["steps"].inserted == 1
+        assert counts.inserted == 3
+
+    def test_rewriting_a_sample_counts_as_updated_for_its_type(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        first = self._sample(user.id, now, SeriesType.heart_rate)
+        series_repo.bulk_create(db, [first])
+        db.commit()
+
+        counts = series_repo.bulk_create(db, [first.model_copy(update={"value": 99})])
+        db.commit()
+
+        assert counts.by_type["heart_rate"].inserted == 0
+        assert counts.by_type["heart_rate"].updated == 1
+
+    def test_unchanged_resync_still_counts_as_updated(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        """An identical row never reaches RETURNING, so it must be counted from staging."""
+        user = UserFactory()
+        now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+        sample = self._sample(user.id, now, SeriesType.heart_rate)
+        series_repo.bulk_create(db, [sample])
+        db.commit()
+
+        counts = series_repo.bulk_create(db, [sample])
+        db.commit()
+
+        assert counts.by_type["heart_rate"].inserted == 0
+        assert counts.by_type["heart_rate"].updated == 1
+        assert sum(c.updated for c in counts.by_type.values()) == counts.updated
+
+    def test_breakdowns_merge_when_counts_are_summed(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        """Providers accumulate counts across batches; the per-type spans must widen."""
+        user = UserFactory()
+        now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+        first = series_repo.bulk_create(db, [self._sample(user.id, now, SeriesType.heart_rate)])
+        db.commit()
+        second = series_repo.bulk_create(
+            db,
+            [
+                self._sample(user.id, now + timedelta(days=1), SeriesType.heart_rate),
+                self._sample(user.id, now, SeriesType.steps),
+            ],
+        )
+        db.commit()
+
+        total = first + second
+
+        assert set(total.by_type) == {"heart_rate", "steps"}
+        assert total.by_type["heart_rate"].inserted == 2
+        assert total.by_type["heart_rate"].covered_start == now
+        assert total.by_type["heart_rate"].covered_end == now + timedelta(days=1)
+
+    def test_adding_counts_keeps_the_split_types_and_span_but_a_plain_int_only_the_total(self) -> None:
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        counts = WriteCounts(
+            2,
+            1,
+            {
+                "steps": TypeCounts(2, 1, start, start + timedelta(days=1)),
+                "heart_rate": TypeCounts(0, 0, start - timedelta(days=1), start),
+            },
+        )
+
+        merged = counts + WriteCounts(
+            1, 0, {"steps": TypeCounts(1, 0, start + timedelta(days=2), start + timedelta(days=2))}
+        )
+        with_int = counts + 5
+
+        assert (merged.inserted, merged.updated) == (3, 1)
+        assert merged.by_type["steps"].inserted == 3
+        assert (merged.covered_start, merged.covered_end) == (start - timedelta(days=1), start + timedelta(days=2))
+        # A plain int has no split to keep, so the sum is a plain int.
+        assert (type(with_int), with_int) == (int, 8)
+
+
+class TestHasSamplesInRange:
+    START = datetime(2026, 3, 1, 8, tzinfo=timezone.utc)
+
+    def _probe(self, db: Session, source: DataSource, device_model: str | None) -> bool:
+        return DataPointSeriesRepository(SeriesSample).has_samples_in_range(
+            db,
+            source.user_id,
+            "strava",
+            device_model,
+            [SeriesType.heart_rate, SeriesType.power],
+            self.START,
+            self.START + timedelta(hours=1),
+        )
+
+    def _sample(self, db: Session, source: DataSource, series_type: SeriesType, at: datetime) -> None:
+        db.add(
+            SeriesSample(
+                data_source_id=source.id,
+                series_type_definition_id=get_series_type_id(series_type),
+                recorded_at=at,
+                value=Decimal(1),
+            )
+        )
+        db.flush()
+
+    def test_a_sample_of_the_types_in_the_window_counts(self, db: Session) -> None:
+        source = DataSourceFactory(user=UserFactory(), provider="strava", source="strava", device_model="Edge")
+        self._sample(db, source, SeriesType.power, self.START + timedelta(minutes=5))
+
+        assert self._probe(db, source, "Edge")
+        assert not self._probe(db, source, "Watch")
+
+    def test_other_types_and_times_dont(self, db: Session) -> None:
+        source = DataSourceFactory(user=UserFactory(), provider="strava", source="strava", device_model="Edge")
+        self._sample(db, source, SeriesType.steps, self.START + timedelta(minutes=5))
+        self._sample(db, source, SeriesType.heart_rate, self.START + timedelta(hours=1))
+
+        assert not self._probe(db, source, "Edge")
+
+
+class TestStoredInWindows:
+    START = datetime(2026, 7, 2, 20, 27, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def series_repo(self) -> DataPointSeriesRepository:
+        return DataPointSeriesRepository(SeriesSample)
+
+    @staticmethod
+    def _watch(user: User | None = None, model: str = "Watch6,18") -> DataSource:
+        return DataSourceFactory(user=user, source_app_id=APPLE_WATCH_APP_ID, device_model=model)
+
+    def _energy(
+        self,
+        db: Session,
+        source: DataSource,
+        minute: int,
+        value: str,
+        external_id: str | None = None,
+        window_seconds: int | None = None,
+    ) -> None:
+        definition = db.query(SeriesTypeDefinition).filter_by(code=SeriesType.active_energy.value).one()
+        DataPointSeriesFactory(
+            data_source=source,
+            series_type=definition,
+            recorded_at=self.START + timedelta(minutes=minute),
+            value=Decimal(value),
+            external_id=external_id,
+            window_seconds=window_seconds,
+        )
+
+    def _window(self, start_minute: int = 0, end_minute: int = 10, external_id: str | None = None) -> StoredWindow:
+        return StoredWindow(
+            source_app_id=APPLE_WATCH_APP_ID,
+            series_type_definition_id=get_series_type_id(SeriesType.active_energy),
+            start=self.START + timedelta(minutes=start_minute),
+            end=self.START + timedelta(minutes=end_minute),
+            external_id=external_id,
+        )
+
+    def test_counts_and_sums_the_samples_inside_the_window(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        source = self._watch()
+        for minute, value in ((0, "1.5"), (5, "2.5"), (10, "4")):  # the last one at the window's end
+            self._energy(db, source, minute, value)
+
+        assert series_repo.stored_in_windows(db, source.user_id, [self._window()]) == [
+            Coverage(2, 2, Decimal("4"), Decimal("2.5"))
+        ]
+
+    def test_a_sample_counts_only_when_it_ends_inside_the_window(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        source = self._watch()
+        self._energy(db, source, 8, "1.5", window_seconds=120)  # ends at the window's end
+        self._energy(db, source, 9, "4", window_seconds=120)  # ends after it
+
+        assert series_repo.stored_in_windows(db, source.user_id, [self._window()]) == [
+            Coverage(1, 0, Decimal("1.5"), Decimal("1.5"))
+        ]
+
+    def test_a_sample_counts_when_only_the_truncated_seconds_put_it_past_the_window(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        # Windows are whole seconds: a series over 0.1-10.9 s reads as ending at 10.1 s, its original over 5.5-10.9 s
+        # as ending at 10.5 s
+        source = self._watch()
+        DataPointSeriesFactory(
+            data_source=source,
+            series_type=db.query(SeriesTypeDefinition).filter_by(code=SeriesType.active_energy.value).one(),
+            recorded_at=self.START + timedelta(seconds=5.5),
+            value=Decimal("2"),
+            window_seconds=5,
+        )
+        window = StoredWindow(
+            source_app_id=APPLE_WATCH_APP_ID,
+            series_type_definition_id=get_series_type_id(SeriesType.active_energy),
+            start=self.START + timedelta(seconds=0.1),
+            end=self.START + timedelta(seconds=10.1),
+            external_id=None,
+        )
+
+        assert series_repo.stored_in_windows(db, source.user_id, [window]) == [
+            Coverage(1, 0, Decimal("2"), Decimal("2"))
+        ]
+
+    def test_reads_every_source_of_the_writer_app_and_nothing_else(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        self._energy(db, self._watch(user), 1, "1")
+        self._energy(db, self._watch(user, "iPhone15,2"), 2, "2")
+        self._energy(db, DataSourceFactory(user=user, source_app_id="com.ouraring.oura", device_model=None), 3, "4")
+        self._energy(db, self._watch(), 4, "8")  # another user
+        DataPointSeriesFactory(  # heart rate, another type
+            data_source=self._watch(user, "Watch7,9"), recorded_at=self.START + timedelta(minutes=5)
+        )
+
+        assert series_repo.stored_in_windows(db, user.id, [self._window()]) == [
+            Coverage(2, 2, Decimal("3"), Decimal("2"))
+        ]
+
+    def test_a_sample_does_not_cover_itself(self, db: Session, series_repo: DataPointSeriesRepository) -> None:
+        source = self._watch()
+        self._energy(db, source, 0, "3", external_id="SERIES")
+        self._energy(db, source, 1, "1", external_id="ORIGINAL")
+        self._energy(db, source, 2, "1")
+
+        window = self._window(external_id="SERIES")
+        assert series_repo.stored_in_windows(db, source.user_id, [window]) == [
+            Coverage(2, 2, Decimal("2"), Decimal("1"))
+        ]
+
+    def test_counts_the_samples_without_a_window_as_instants(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        source = self._watch()
+        self._energy(db, source, 1, "1")
+        self._energy(db, source, 2, "1")
+        self._energy(db, source, 3, "5", window_seconds=300)
+
+        assert series_repo.stored_in_windows(db, source.user_id, [self._window()]) == [
+            Coverage(3, 2, Decimal("7"), Decimal("5"))
+        ]
+
+    def test_keeps_the_order_and_gives_nothing_for_an_empty_window(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        source = self._watch()
+        self._energy(db, source, 30, "2")
+
+        assert series_repo.stored_in_windows(db, source.user_id, [self._window(), self._window(25, 35)]) == [
+            Coverage(0, 0, Decimal(0), Decimal(0)),
+            Coverage(1, 1, Decimal("2"), Decimal("2")),
+        ]
+        assert series_repo.stored_in_windows(db, source.user_id, []) == []

@@ -9,7 +9,7 @@ from app.mappings import FKUser, FKUserConnection, OneToMany, PrimaryKey, str_32
 from app.schemas.enums import ProviderName
 
 if TYPE_CHECKING:
-    from app.models.data_point_series import DataPointSeries
+    from app.models.series_sample import SeriesSample
     from app.models.event_record import EventRecord
 
 
@@ -21,8 +21,26 @@ class DataSource(BaseDbModel):
     """
 
     __tablename__ = "data_source"
+    # Identity tiers, most stable first: provider device id, writer app id + model, then model + source.
     __table_args__ = (
         Index("ix_data_source_user_provider", "user_id", "provider"),
+        Index(
+            "uq_data_source_device",
+            "user_id",
+            "provider",
+            "device_id",
+            unique=True,
+            postgresql_where=text("device_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_data_source_app",
+            "user_id",
+            "provider",
+            "source_app_id",
+            text("COALESCE(device_model, '')"),
+            unique=True,
+            postgresql_where=text("device_id IS NULL AND source_app_id IS NOT NULL"),
+        ),
         Index(
             "uq_data_source_identity",
             "user_id",
@@ -30,6 +48,7 @@ class DataSource(BaseDbModel):
             text("COALESCE(device_model, '')"),
             text("COALESCE(source, '')"),
             unique=True,
+            postgresql_where=text("device_id IS NULL AND source_app_id IS NULL"),
         ),
     )
 
@@ -39,9 +58,21 @@ class DataSource(BaseDbModel):
     user_connection_id: Mapped[FKUserConnection]
     device_model: Mapped[str_100 | None]
     software_version: Mapped[str_50 | None]
-    source: Mapped[str_50 | None]
+    # Apple HealthKit tags on-device data with source bundle ids like
+    # "com.apple.health.<UUID>" (53 chars), so 50 is too short and aborts SDK
+    # imports - see migration 264b79d7c541. Populated by ensure_data_source()
+    # in app/repositories/data_source_repository.py. Apple documents no max
+    # length for HKSource.bundleIdentifier (it is an app bundle id or a device
+    # UUID, see https://developer.apple.com/documentation/healthkit/hksource/bundleidentifier);
+    # 100 fits the observed identifiers and matches the other str_100 columns.
+    source: Mapped[str_100 | None]
     device_type: Mapped[str_32 | None]
     original_source_name: Mapped[str_100 | None]
+    # Stable identifiers from the provider: a per-device id (Polar device_id, Samsung deviceId)
+    # and the writer app id (HealthKit/Health Connect appId)
+    device_id: Mapped[str_100 | None]
+    source_app_id: Mapped[str_100 | None]
+    device_manufacturer: Mapped[str_100 | None]
 
     event_records: Mapped[OneToMany["EventRecord"]]
-    data_points: Mapped[OneToMany["DataPointSeries"]]
+    data_points: Mapped[OneToMany["SeriesSample"]]

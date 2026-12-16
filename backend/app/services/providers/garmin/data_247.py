@@ -1,33 +1,83 @@
 """Garmin 247 Data implementation for sleep, dailies, epochs, and body composition."""
 
-import logging
+import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
+
+from redis.exceptions import RedisError
+from sqlalchemy import text
 
 from app.config import settings
 from app.constants.sleep import SleepStageType
 from app.database import DbSession
-from app.models import DataPointSeries, EventRecord
-from app.repositories import DataSourceRepository, EventRecordRepository, UserConnectionRepository
-from app.repositories.data_point_series_repository import DataPointSeriesRepository
-from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType
+from app.integrations.redis_client import get_redis_client
+from app.models import EventRecord, EventRecordDetail, SeriesSample
+from app.repositories import (
+    DataSourceRepository,
+    EventRecordDetailRepository,
+    EventRecordRepository,
+    UserConnectionRepository,
+)
+from app.repositories.data_point_series_repository import DataPointSeriesRepository, WriteCounts
+from app.schemas.enums import EventCategory, HealthScoreCategory, ProviderName, SeriesType, daily_total_flag
 from app.schemas.model_crud.activities import (
+    CalendarPeriod,
     EventRecordCreate,
     EventRecordDetailCreate,
     HealthScoreCreate,
+    MenstrualCycleDetailCreate,
     ScoreComponent,
     SleepStage,
     TimeSeriesSampleCreate,
 )
 from app.services.event_record_service import event_record_service
+from app.services.fit_parser import parse_fit_file
 from app.services.health_score_service import health_score_service
-from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.api_client import download_binary_content, make_authenticated_request
+from app.services.providers.garmin.coverage import (
+    ACTIVITY_SAMPLE_SERIES,
+    DAILIES_SERIES,
+    EPOCHS_SERIES,
+    WORKOUT_ENERGY_SERIES,
+)
+from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.services.raw_payload_storage import store_fit_file
+from app.utils.conversion import seconds_to_minutes, sum_optional, to_decimal
 from app.utils.dates import offset_to_iso
-from app.utils.structured_logging import log_structured
+from app.utils.structured_logging import get_logger
+
+logger = get_logger(__name__)
+
+
+def _is_garmin_url(url: str) -> bool:
+    """Only Garmin gets the user's bearer token."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+    return parsed.scheme == "https" and (host == "garmin.com" or host.endswith(".garmin.com"))
+
+
+# Series types to skip when parsing FIT files — already present from activityDetails.
+# Derived from ACTIVITY_SAMPLE_SERIES so additions to the map are automatically
+# excluded. air_temperature is excepted: Garmin omits airTemperatureCelcius from
+# activityDetails JSON even on devices with a temperature sensor, so FIT is the
+# only source for it.
+_ACTIVITY_DETAILS_SERIES_TYPES: frozenset[SeriesType] = frozenset(st for _, st in ACTIVITY_SAMPLE_SERIES) - {
+    SeriesType.air_temperature
+}
+
+# Garmin splits a large push into requests seconds apart, so a slot's types are joined within this window; a later
+# push of the slot replaces it, as the Health API requires (§7.2), and starts afresh.
+EPOCH_SLOT_TTL_SECONDS = 15 * 60
+EPOCH_SLOT_SECONDS = 900
+# Garmin sends one epoch per activity type in a slot: a per-type epoch field becomes a series only through this map,
+# so it is summed over the slot's types and merged across pushes.
+EPOCH_SUMMED_FIELDS = {"steps": "steps", "energy": "activeKilocalories"}
+EPOCH_STORED_FIELDS = (*EPOCH_SUMMED_FIELDS.values(), "activeTimeInSeconds")
 
 
 class Garmin247Data(Base247DataTemplate):
@@ -51,10 +101,10 @@ class Garmin247Data(Base247DataTemplate):
     ):
         super().__init__(provider_name, api_base_url, oauth)
         self.event_record_repo = EventRecordRepository(EventRecord)
+        self.event_record_detail_repo = EventRecordDetailRepository(EventRecordDetail)
         self.data_source_repo = DataSourceRepository()
         self.connection_repo = UserConnectionRepository()
-        self.data_point_repo = DataPointSeriesRepository(DataPointSeries)
-        self.logger = logging.getLogger(self.__class__.__name__)
+        self.data_point_repo = DataPointSeriesRepository(SeriesSample)
 
     # -------------------------------------------------------------------------
     # Helper Methods
@@ -67,6 +117,14 @@ class Garmin247Data(Base247DataTemplate):
     def _from_epoch_seconds(self, ts: int) -> datetime:
         """Convert UTC Unix timestamp (seconds) to datetime."""
         return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+    @staticmethod
+    def _from_calendar_date(calendar_date: str) -> datetime | None:
+        """Noon UTC of Garmin's calendar date, so the value stays on that day in any timezone."""
+        try:
+            return datetime.strptime(calendar_date, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
+        except ValueError:
+            return None
 
     def _make_api_request(
         self,
@@ -128,13 +186,15 @@ class Garmin247Data(Base247DataTemplate):
                 elif response:
                     all_data.append(response)
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "warning",
-                    f"Error fetching {endpoint} chunk ({current_start.isoformat()} to {current_end.isoformat()}): {e}",
+                logger.warning(
+                    "Error fetching chunk",
                     provider="garmin",
                     task="fetch_in_chunks",
                     user_id=str(user_id),
+                    endpoint=endpoint,
+                    chunk_start=current_start.isoformat(),
+                    chunk_end=current_end.isoformat(),
+                    error=str(e),
                 )
 
             current_start = current_end
@@ -173,9 +233,7 @@ class Garmin247Data(Base247DataTemplate):
                         )
                     )
                 except (KeyError, TypeError, ValueError):
-                    log_structured(
-                        self.logger,
-                        "warning",
+                    logger.warning(
                         "Invalid sleep stage interval data",
                         interval_data=iv,
                         provider="garmin",
@@ -198,11 +256,12 @@ class Garmin247Data(Base247DataTemplate):
         if sleep_score is None and sleep_qualifier is None:
             return None
 
-        start_time_str = normalized_sleep.get("start_time")
-        if not start_time_str:
+        # The wake-up, so the score belongs to the day the user wakes up
+        end_time_str = normalized_sleep.get("end_time")
+        if not end_time_str:
             return None
         try:
-            recorded_at = datetime.fromisoformat(start_time_str.replace("Z", "+00:00"))
+            recorded_at = datetime.fromisoformat(end_time_str.replace("Z", "+00:00"))
         except (ValueError, AttributeError):
             return None
 
@@ -214,6 +273,7 @@ class Garmin247Data(Base247DataTemplate):
             value=sleep_score,
             qualifier=sleep_qualifier,
             recorded_at=recorded_at,
+            zone_offset=normalized_sleep.get("zone_offset"),
             components=sleep_score_components,
         )
 
@@ -221,7 +281,7 @@ class Garmin247Data(Base247DataTemplate):
         self,
         raw_sleep: dict[str, Any],
         user_id: UUID,
-    ) -> tuple[dict[str, Any], HealthScoreCreate | None]:  # ty:ignore[invalid-method-override]
+    ) -> tuple[dict[str, Any], HealthScoreCreate | None]:  # ty:ignore[incompatible-method-override]
         """Normalize Garmin sleep data to internal schema."""
         start_ts = raw_sleep.get("startTimeInSeconds", 0)
         duration = raw_sleep.get("durationInSeconds", 0)
@@ -232,10 +292,11 @@ class Garmin247Data(Base247DataTemplate):
         zone_offset = offset_to_iso(raw_sleep.get("startTimeOffsetInSeconds"))
 
         # Sleep stages (in seconds)
-        deep_seconds = raw_sleep.get("deepSleepDurationInSeconds") or 0
-        light_seconds = raw_sleep.get("lightSleepDurationInSeconds") or 0
-        rem_seconds = raw_sleep.get("remSleepInSeconds") or 0
-        awake_seconds = raw_sleep.get("awakeDurationInSeconds") or 0
+        # Absent when not measured (e.g. validation=MANUAL)
+        deep_seconds = raw_sleep.get("deepSleepDurationInSeconds")
+        light_seconds = raw_sleep.get("lightSleepDurationInSeconds")
+        rem_seconds = raw_sleep.get("remSleepInSeconds")
+        awake_seconds = raw_sleep.get("awakeDurationInSeconds")
 
         sleep_stages: list[SleepStage] | None = None
         if sleep_map := raw_sleep.get("sleepLevelsMap"):
@@ -274,18 +335,53 @@ class Garmin247Data(Base247DataTemplate):
                 "awake_seconds": awake_seconds,
             },
             "stage_timestamps": sleep_stages,
-            "avg_heart_rate_bpm": raw_sleep.get("averageHeartRate"),
-            "min_heart_rate_bpm": raw_sleep.get("lowestHeartRate"),
-            "avg_respiration": raw_sleep.get("respirationAvg"),
-            "avg_spo2_percent": raw_sleep.get("avgOxygenSaturation"),
             "sleep_score": sleep_score,
             "sleep_qualifier": sleep_qualifier,
             "sleep_score_components": sleep_score_components,
             "validation": raw_sleep.get("validation"),
             "garmin_summary_id": raw_sleep.get("summaryId"),
+            "is_nap": False,
+            "naps": raw_sleep.get("naps") or [],
             "raw": raw_sleep,
         }
         return normalized, self._normalize_sleep_health_score(normalized, user_id)
+
+    def _build_nap_record(
+        self,
+        nap: dict[str, Any],
+        user_id: UUID,
+        parent_summary_id: str | None = None,
+        validation: str | None = None,
+    ) -> tuple[EventRecordCreate, EventRecordDetailCreate] | None:
+        """Build EventRecord + EventRecordDetail for a nap entry from a Garmin sleep summary."""
+        start_ts = nap.get("napStartTimeInSeconds", 0)
+        duration = nap.get("napDurationInSeconds", 0)
+        if not start_ts or not duration:
+            return None
+
+        nap_id = uuid4()
+        record = EventRecordCreate(
+            id=nap_id,
+            category=EventCategory.SLEEP,
+            type="sleep_session",
+            source_name="Garmin",
+            device_model=None,
+            duration_seconds=duration,
+            start_datetime=self._from_epoch_seconds(start_ts),
+            end_datetime=self._from_epoch_seconds(start_ts + duration),
+            zone_offset=offset_to_iso(nap.get("napOffsetInSeconds")),
+            external_id=f"{parent_summary_id}-nap-{start_ts}" if parent_summary_id else None,
+            source=self.provider_name,
+            user_id=user_id,
+        )
+        detail = EventRecordDetailCreate(
+            record_id=nap_id,
+            sleep_total_duration_minutes=duration // 60,
+            sleep_time_in_bed_minutes=duration // 60,
+            is_nap=True,
+            provider_state=validation,
+        )
+        return record, detail
 
     def _build_sleep_record(
         self,
@@ -304,19 +400,18 @@ class Garmin247Data(Base247DataTemplate):
             end_dt = datetime.fromisoformat(normalized_sleep["end_time"].replace("Z", "+00:00"))
 
         if not start_dt or not end_dt:
-            log_structured(
-                self.logger,
-                "warning",
-                f"Missing start/end time for sleep {sleep_id}",
+            logger.warning(
+                "Missing start/end time for sleep",
                 provider="garmin",
                 task="build_sleep_record",
                 user_id=str(user_id),
+                sleep_id=str(sleep_id),
             )
             return None
 
         record = EventRecordCreate(
             id=sleep_id,
-            category="sleep",
+            category=EventCategory.SLEEP,
             type="sleep_session",
             source_name="Garmin",
             device_model=None,
@@ -330,25 +425,29 @@ class Garmin247Data(Base247DataTemplate):
         )
 
         stages = normalized_sleep.get("stages", {})
-        asleep_seconds = stages.get("deep_seconds", 0) + stages.get("light_seconds", 0) + stages.get("rem_seconds", 0)
+        deep_seconds = stages.get("deep_seconds")
+        light_seconds = stages.get("light_seconds")
+        rem_seconds = stages.get("rem_seconds")
+        asleep_seconds = sum_optional(deep_seconds, light_seconds, rem_seconds)
         time_in_bed_seconds = normalized_sleep.get("duration_seconds") or 0
-        efficiency_score = Decimal(str(asleep_seconds / time_in_bed_seconds * 100)) if time_in_bed_seconds > 0 else None
+        efficiency_score = (
+            Decimal(str(asleep_seconds / time_in_bed_seconds * 100))
+            if asleep_seconds is not None and time_in_bed_seconds > 0
+            else None
+        )
 
         detail = EventRecordDetailCreate(
             record_id=sleep_id,
-            sleep_total_duration_minutes=asleep_seconds // 60,
+            sleep_total_duration_minutes=seconds_to_minutes(asleep_seconds),
             sleep_time_in_bed_minutes=time_in_bed_seconds // 60,
             sleep_efficiency_score=efficiency_score,
-            sleep_deep_minutes=stages.get("deep_seconds", 0) // 60,
-            sleep_light_minutes=stages.get("light_seconds", 0) // 60,
-            sleep_rem_minutes=stages.get("rem_seconds", 0) // 60,
-            sleep_awake_minutes=stages.get("awake_seconds", 0) // 60,
-            is_nap=False,
-            heart_rate_avg=Decimal(str(normalized_sleep["avg_heart_rate_bpm"]))
-            if normalized_sleep.get("avg_heart_rate_bpm")
-            else None,
-            heart_rate_min=normalized_sleep.get("min_heart_rate_bpm"),
+            sleep_deep_minutes=seconds_to_minutes(deep_seconds),
+            sleep_light_minutes=seconds_to_minutes(light_seconds),
+            sleep_rem_minutes=seconds_to_minutes(rem_seconds),
+            sleep_awake_minutes=seconds_to_minutes(stages.get("awake_seconds")),
+            is_nap=normalized_sleep.get("is_nap", False),
             sleep_stages=normalized_sleep.get("stage_timestamps"),
+            provider_state=normalized_sleep.get("validation"),
         )
 
         return record, detail
@@ -368,13 +467,13 @@ class Garmin247Data(Base247DataTemplate):
         try:
             event_record_service.create_or_merge_sleep(db, user_id, record, detail, settings.sleep_end_gap_minutes)
         except Exception as e:
-            log_structured(
-                self.logger,
-                "error",
-                f"Error saving sleep record {normalized_sleep['id']}: {e}",
+            logger.error(
+                "Error saving sleep record",
                 provider="garmin",
                 task="save_sleep_data",
                 user_id=str(user_id),
+                sleep_id=str(normalized_sleep["id"]),
+                error=str(e),
             )
 
     # -------------------------------------------------------------------------
@@ -403,9 +502,8 @@ class Garmin247Data(Base247DataTemplate):
         if start_ts:
             recorded_at = self._from_epoch_seconds(start_ts)
         elif calendar_date:
-            try:
-                recorded_at = datetime.strptime(calendar_date, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
-            except ValueError:
+            recorded_at = self._from_calendar_date(calendar_date)
+            if recorded_at is None:
                 return scores
         else:
             return scores
@@ -452,8 +550,11 @@ class Garmin247Data(Base247DataTemplate):
             "avg_stress": raw_daily.get("averageStressLevel"),
             "max_stress": raw_daily.get("maxStressLevel"),
             "stress_qualifier": raw_daily.get("stressQualifier"),
-            "moderate_intensity_minutes": (raw_daily.get("moderateIntensityDurationInSeconds") or 0) // 60,
-            "vigorous_intensity_minutes": (raw_daily.get("vigorousIntensityDurationInSeconds") or 0) // 60,
+            "exercise_time": seconds_to_minutes(
+                raw_daily.get("moderateIntensityDurationInSeconds"),
+                raw_daily.get("vigorousIntensityDurationInSeconds"),
+            ),
+            "active_time": seconds_to_minutes(raw_daily.get("activeTimeInSeconds")),
             "heart_rate_samples": raw_daily.get("timeOffsetHeartRateSamples"),
             "garmin_summary_id": raw_daily.get("summaryId"),
         }
@@ -475,29 +576,25 @@ class Garmin247Data(Base247DataTemplate):
         if start_ts:
             recorded_at = self._from_epoch_seconds(start_ts)
         elif calendar_date:
-            try:
-                recorded_at = datetime.strptime(calendar_date, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
-            except ValueError:
+            recorded_at = self._from_calendar_date(calendar_date)
+            if recorded_at is None:
                 return samples
         else:
             return samples
 
         zone_offset = normalized_daily.get("zone_offset")
+        period = (
+            # durationInSeconds is less than a day after a mid-day sync, so the day is always a whole one
+            CalendarPeriod.local_day(recorded_at, zone_offset=zone_offset)
+            if start_ts
+            else CalendarPeriod.of_date(recorded_at.date(), zone_offset)
+        )
 
-        series_mappings: list[tuple[str, SeriesType]] = [
-            ("steps", SeriesType.steps),
-            ("active_calories", SeriesType.energy),
-            ("resting_heart_rate", SeriesType.resting_heart_rate),
-            ("floors_climbed", SeriesType.flights_climbed),
-            ("distance_meters", SeriesType.distance_walking_running),
-        ]
-
-        for field, series_type in series_mappings:
+        for field, series_type in DAILIES_SERIES:
             value = normalized_daily.get(field)
             if value is not None:
                 samples.append(
                     TimeSeriesSampleCreate(
-                        id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
                         recorded_at=recorded_at,
@@ -505,6 +602,8 @@ class Garmin247Data(Base247DataTemplate):
                         value=Decimal(str(value)),
                         series_type=series_type,
                         external_id=normalized_daily.get("garmin_summary_id"),
+                        is_daily_total=daily_total_flag(series_type, is_daily=True),
+                        period=period,
                     )
                 )
 
@@ -513,25 +612,6 @@ class Garmin247Data(Base247DataTemplate):
             samples.extend(self._collect_heart_rate_samples(user_id, start_ts or 0, hr_samples, zone_offset))
 
         return samples
-
-    def save_dailies_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        normalized_daily: tuple[dict[str, Any], list[HealthScoreCreate]],
-    ) -> int:
-        """Save daily data to DataPointSeries and health scores.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        daily_data, health_scores = normalized_daily
-        samples = self._build_dailies_samples(user_id, daily_data)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        if health_scores:
-            health_score_service.bulk_create(db, health_scores)
-            db.commit()
-        return len(samples)
 
     def _collect_heart_rate_samples(
         self,
@@ -563,7 +643,6 @@ class Garmin247Data(Base247DataTemplate):
                 recorded_at = base_dt + timedelta(seconds=offset_seconds)
 
                 sample = TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -595,66 +674,136 @@ class Garmin247Data(Base247DataTemplate):
         self,
         raw_epochs: list[dict[str, Any]],
         user_id: UUID,
+        db: DbSession | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Normalize epoch data into categorized samples.
 
         Args:
             raw_epochs: List of raw epoch data from API
             user_id: User ID
+            db: Given for a push, whose slots may be split across requests and are joined in its transaction
 
         Returns:
             Dict with keys like 'heart_rate', 'steps', etc.
         """
         heart_rate_samples: list[dict[str, Any]] = []
-        step_samples: list[dict[str, Any]] = []
-        energy_samples: list[dict[str, Any]] = []
+        # Garmin sends one epoch per activity type in a slot, so steps and active calories are summed over them.
+        slots: dict[int, dict[str, Any]] = {}
 
+        skipped: list[tuple[Any, Exception]] = []
         for epoch in raw_epochs:
-            start_ts = epoch.get("startTimeInSeconds", 0)
-            if not start_ts:
-                continue
+            try:
+                self._collect_epoch(epoch, slots, heart_rate_samples)
+            except Exception as e:
+                skipped.append((epoch.get("summaryId") if isinstance(epoch, dict) else None, e))
+        if skipped:
+            logger.error(
+                "Skipped malformed Garmin epochs",
+                exc_info=skipped[0][1],
+                provider="garmin",
+                user_id=str(user_id),
+                skipped=len(skipped),
+                summary_ids=[summary_id for summary_id, _ in skipped[:5]],
+            )
 
-            recorded_at = self._from_epoch_seconds(start_ts)
-            zone_offset = offset_to_iso(epoch.get("startTimeOffsetInSeconds"))
+        if db is not None:
+            self._merge_pushed_epochs(db, user_id, slots)
 
-            # Heart rate
-            mean_hr = epoch.get("meanHeartRateInBeatsPerMinute")
-            if mean_hr:
-                heart_rate_samples.append(
-                    {
-                        "timestamp": recorded_at.isoformat(),
-                        "value": mean_hr,
-                        "zone_offset": zone_offset,
-                    }
+        summed: dict[str, list[dict[str, Any]]] = {key: [] for key in EPOCH_SUMMED_FIELDS}
+        for slot in slots.values():
+            slot_epochs = slot.pop("epochs").values()
+            for key, field in EPOCH_SUMMED_FIELDS.items():
+                values = [value for e in slot_epochs if (value := to_decimal(e.get(field))) is not None]
+                if values:
+                    summed[key].append({**slot, "value": sum(values)})
+
+        return {"heart_rate": heart_rate_samples, **summed}
+
+    def _merge_pushed_epochs(self, db: DbSession, user_id: UUID, slots: dict[int, dict[str, Any]]) -> None:
+        """Join each slot with the activity types the requests of the same push stored before it.
+
+        A transaction lock per slot, held to the commit, makes requests of one push write in turn, so the last one
+        stores the full sum and a plain upsert is enough. A slot whose active time fills it is dropped from Redis;
+        without Redis each request sums only its own epochs.
+        """
+        if not slots:
+            return
+        keys = {start: f"garmin:epochs:{user_id}:{start}" for start in slots}
+        # One order for every request, so two of them never wait on each other's locks.
+        for key in sorted(keys.values()):
+            db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key})
+        try:
+            redis_client = get_redis_client()
+            pipe = redis_client.pipeline()
+            for start, slot in slots.items():
+                pipe.hset(
+                    keys[start],
+                    mapping={
+                        str(activity_type): json.dumps({field: epoch.get(field) for field in EPOCH_STORED_FIELDS})
+                        for activity_type, epoch in slot["epochs"].items()
+                    },
                 )
+                pipe.expire(keys[start], EPOCH_SLOT_TTL_SECONDS)
+                pipe.hgetall(keys[start])
+            stored = pipe.execute()[2::3]
 
-            # Steps
-            steps = epoch.get("steps")
-            if steps is not None:
-                step_samples.append(
-                    {
-                        "timestamp": recorded_at.isoformat(),
-                        "value": steps,
-                        "zone_offset": zone_offset,
-                    }
-                )
+            complete = []
+            for (start, slot), fields in zip(slots.items(), stored):
+                slot["epochs"] = {activity_type: json.loads(value) for activity_type, value in fields.items()}
+                active = sum(to_decimal(e.get("activeTimeInSeconds")) or 0 for e in slot["epochs"].values())
+                if active >= EPOCH_SLOT_SECONDS:
+                    complete.append(keys[start])
+            if complete:
+                redis_client.delete(*complete)
+        except (RedisError, ValueError) as e:
+            logger.warning(
+                "Could not merge Garmin epochs with earlier pushes", provider="garmin", user_id=str(user_id), exc_info=e
+            )
 
-            # Active calories
-            calories = epoch.get("activeKilocalories")
-            if calories is not None:
-                energy_samples.append(
-                    {
-                        "timestamp": recorded_at.isoformat(),
-                        "value": calories,
-                        "zone_offset": zone_offset,
-                    }
-                )
+    def _collect_epoch(
+        self,
+        epoch: dict[str, Any],
+        slots: dict[int, dict[str, Any]],
+        heart_rate_samples: list[dict[str, Any]],
+    ) -> None:
+        """Add one epoch to its slot, and its heart rate if any. Raises on a malformed epoch."""
+        start_ts = epoch.get("startTimeInSeconds", 0)
+        if not start_ts:
+            return
 
-        return {
-            "heart_rate": heart_rate_samples,
-            "steps": step_samples,
-            "energy": energy_samples,
-        }
+        recorded_at = self._from_epoch_seconds(start_ts)
+        zone_offset = offset_to_iso(epoch.get("startTimeOffsetInSeconds"))
+
+        # Garmin epoch summaryId is "{devicePrefix}-{hex(startTimeInSeconds)}-{activityTypeCode}".
+        # Strip only the activityType suffix → "{devicePrefix}-{hex(start)}", a stable
+        # per-slot id shared by every activity in the slot, so intraday rows carry a real,
+        # deterministic external_id. Require >=2 dashes before stripping so a malformed
+        # 2-part id can't collapse to the bare device prefix (which would collide across slots).
+        summary_id = epoch.get("summaryId")
+        slot_external_id = summary_id.rpartition("-")[0] if summary_id and summary_id.count("-") >= 2 else summary_id
+        window_seconds = epoch.get("durationInSeconds") or None
+
+        slot = slots.setdefault(start_ts, {"epochs": {}})
+        slot.update(
+            timestamp=recorded_at.isoformat(),
+            zone_offset=zone_offset,
+            external_id=slot_external_id,
+            window_seconds=window_seconds,
+        )
+        slot["epochs"][epoch.get("activityType")] = epoch
+
+        # Heart rate
+        mean_hr = epoch.get("meanHeartRateInBeatsPerMinute")
+        if mean_hr:
+            heart_rate_samples.append(
+                {
+                    "timestamp": recorded_at.isoformat(),
+                    "value": mean_hr,
+                    "zone_offset": zone_offset,
+                    "external_id": slot_external_id,
+                    "window_seconds": window_seconds,
+                }
+            )
 
     def _build_epochs_samples(
         self,
@@ -663,14 +812,9 @@ class Garmin247Data(Base247DataTemplate):
     ) -> list[TimeSeriesSampleCreate]:
         """Build time series samples from normalized epoch data (no DB interaction)."""
         samples: list[TimeSeriesSampleCreate] = []
-        type_mapping: dict[str, SeriesType] = {
-            "heart_rate": SeriesType.heart_rate,
-            "steps": SeriesType.steps,
-            "energy": SeriesType.energy,
-        }
 
         for key, epoch_samples in normalized_epochs.items():
-            series_type = type_mapping.get(key)
+            series_type = EPOCHS_SERIES.get(key)
             if not series_type:
                 continue
 
@@ -684,13 +828,15 @@ class Garmin247Data(Base247DataTemplate):
                 try:
                     recorded_at = datetime.fromisoformat(timestamp_str.replace("Z", "+00:00"))
                     sample_create = TimeSeriesSampleCreate(
-                        id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
                         recorded_at=recorded_at,
                         zone_offset=sample.get("zone_offset"),
                         value=Decimal(str(value)),
                         series_type=series_type,
+                        external_id=sample.get("external_id"),
+                        window_seconds=sample.get("window_seconds"),
+                        is_daily_total=daily_total_flag(series_type, is_daily=False),
                     )
                     samples.append(sample_create)
                 except Exception:
@@ -698,34 +844,9 @@ class Garmin247Data(Base247DataTemplate):
 
         return samples
 
-    def save_epochs_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        normalized_epochs: dict[str, list[dict[str, Any]]],
-    ) -> int:
-        """Save epoch samples to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_epochs_samples(user_id, normalized_epochs)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
-
     # -------------------------------------------------------------------------
     # Body Composition - /wellness-api/rest/bodyComps
     # -------------------------------------------------------------------------
-
-    def get_body_composition(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        start_time: datetime,
-        end_time: datetime,
-    ) -> list[dict[str, Any]]:
-        """Fetch body composition from Garmin /wellness-api/rest/bodyComps."""
-        return self._fetch_in_chunks(db, user_id, "/wellness-api/rest/bodyComps", start_time, end_time)
 
     def _build_body_comp_samples(
         self,
@@ -748,7 +869,6 @@ class Garmin247Data(Base247DataTemplate):
         if weight_grams:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -764,7 +884,6 @@ class Garmin247Data(Base247DataTemplate):
         if body_fat:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -780,7 +899,6 @@ class Garmin247Data(Base247DataTemplate):
         if bmi:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -791,22 +909,52 @@ class Garmin247Data(Base247DataTemplate):
                 )
             )
 
+        # Skeletal muscle mass (convert grams to kg)
+        muscle_mass_grams = raw_body_comp.get("muscleMassInGrams")
+        if muscle_mass_grams:
+            samples.append(
+                TimeSeriesSampleCreate(
+                    user_id=user_id,
+                    source=self.provider_name,
+                    recorded_at=recorded_at,
+                    zone_offset=zone_offset,
+                    value=Decimal(str(muscle_mass_grams)) / 1000,  # Convert to kg
+                    series_type=SeriesType.skeletal_muscle_mass,
+                    external_id=summary_id,
+                )
+            )
+
+        # Bone mass (convert grams to kg)
+        bone_mass_grams = raw_body_comp.get("boneMassInGrams")
+        if bone_mass_grams:
+            samples.append(
+                TimeSeriesSampleCreate(
+                    user_id=user_id,
+                    source=self.provider_name,
+                    recorded_at=recorded_at,
+                    zone_offset=zone_offset,
+                    value=Decimal(str(bone_mass_grams)) / 1000,  # Convert to kg
+                    series_type=SeriesType.bone_mass,
+                    external_id=summary_id,
+                )
+            )
+
+        # Body water percentage
+        body_water = raw_body_comp.get("bodyWaterInPercent")
+        if body_water:
+            samples.append(
+                TimeSeriesSampleCreate(
+                    user_id=user_id,
+                    source=self.provider_name,
+                    recorded_at=recorded_at,
+                    zone_offset=zone_offset,
+                    value=Decimal(str(body_water)),
+                    series_type=SeriesType.body_water_percentage,
+                    external_id=summary_id,
+                )
+            )
+
         return samples
-
-    def save_body_composition(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_body_comp: dict[str, Any],
-    ) -> int:
-        """Save body composition metrics to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_body_comp_samples(user_id, raw_body_comp)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # HRV (Heart Rate Variability) - /wellness-api/rest/hrv
@@ -825,9 +973,7 @@ class Garmin247Data(Base247DataTemplate):
         zone_offset = offset_to_iso(raw_hrv.get("startTimeOffsetInSeconds"))
 
         if not start_ts:
-            log_structured(
-                self.logger,
-                "warning",
+            logger.warning(
                 "HRV data missing startTimeInSeconds",
                 provider="garmin",
                 task="build_hrv_samples",
@@ -839,9 +985,9 @@ class Garmin247Data(Base247DataTemplate):
         last_night_avg = raw_hrv.get("lastNightAvg")
         if last_night_avg is not None:
             recorded_at = self._from_epoch_seconds(start_ts)
+            night_of = self._from_calendar_date(calendar_date) if calendar_date else None
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -849,9 +995,15 @@ class Garmin247Data(Base247DataTemplate):
                     value=Decimal(str(last_night_avg)),
                     series_type=SeriesType.heart_rate_variability_rmssd,
                     external_id=summary_id,
+                    period=CalendarPeriod.of_date(night_of.date(), zone_offset) if night_of else None,
                 )
             )
-            self.logger.debug(f"Collecting HRV nightly avg={last_night_avg}ms for {calendar_date}")
+            logger.debug(
+                "Collecting HRV nightly avg",
+                provider="garmin",
+                user_id=str(user_id),
+                calendar_date=calendar_date,
+            )
 
         # Collect individual HRV readings from hrvValues
         hrv_values = raw_hrv.get("hrvValues", {})
@@ -861,7 +1013,6 @@ class Garmin247Data(Base247DataTemplate):
                     offset_seconds = int(offset_str)
                     recorded_at = self._from_epoch_seconds(start_ts + offset_seconds)
                     sample = TimeSeriesSampleCreate(
-                        id=uuid4(),
                         user_id=user_id,
                         source=self.provider_name,
                         recorded_at=recorded_at,
@@ -872,24 +1023,15 @@ class Garmin247Data(Base247DataTemplate):
                     )
                     samples.append(sample)
                 except Exception as e:
-                    self.logger.debug(f"Failed to collect HRV value at offset {offset_str}: {e}")
+                    logger.debug(
+                        "Failed to collect HRV value at offset",
+                        provider="garmin",
+                        user_id=str(user_id),
+                        offset=offset_str,
+                        error=str(e),
+                    )
 
         return samples
-
-    def save_hrv_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_hrv: dict[str, Any],
-    ) -> int:
-        """Save HRV (Heart Rate Variability) data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_hrv_samples(user_id, raw_hrv)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Activity Data - /wellness-api/rest/activities
@@ -920,10 +1062,10 @@ class Garmin247Data(Base247DataTemplate):
         record_id = uuid4()
         record = EventRecordCreate(
             id=record_id,
-            category="workout",
+            category=EventCategory.WORKOUT,
             type=activity_type.lower(),
             source_name="Garmin",
-            device_model=raw_activity.get("deviceId"),
+            device_model=raw_activity.get("deviceName"),
             duration_seconds=duration,
             start_datetime=start_dt,
             end_datetime=end_dt,
@@ -937,20 +1079,66 @@ class Garmin247Data(Base247DataTemplate):
         calories = raw_activity.get("activeKilocalories")
         avg_hr = raw_activity.get("averageHeartRateInBeatsPerMinute")
         max_hr = raw_activity.get("maxHeartRateInBeatsPerMinute")
-        elevation_gain = raw_activity.get("elevationGainInMeters")
+        elevation_gain = raw_activity.get("totalElevationGainInMeters")
         avg_speed = raw_activity.get("averageSpeedInMetersPerSecond")
+        avg_cadence = (
+            raw_activity.get("averageRunCadenceInStepsPerMinute")
+            or raw_activity.get("averageBikingCadenceInRevPerMinute")
+            or raw_activity.get("averageSwimCadenceInStrokesPerMinute")
+        )
 
         detail = EventRecordDetailCreate(
             record_id=record_id,
             distance=Decimal(str(distance)) if distance is not None else None,
             energy_burned=Decimal(str(calories)) if calories is not None else None,
+            energy_series=WORKOUT_ENERGY_SERIES,
             heart_rate_avg=Decimal(str(avg_hr)) if avg_hr is not None else None,
             heart_rate_max=max_hr,
             total_elevation_gain=Decimal(str(elevation_gain)) if elevation_gain is not None else None,
             average_speed=Decimal(str(avg_speed)) if avg_speed is not None else None,
+            average_cadence=Decimal(str(avg_cadence)) if avg_cadence is not None else None,
         )
 
         return record, detail
+
+    def _build_activity_samples(
+        self,
+        user_id: UUID,
+        raw_activity_details: dict[str, Any],
+    ) -> list[TimeSeriesSampleCreate]:
+        """Build per-second series_sample rows from activityDetails.samples[].
+
+        Called only when settings.ingest_workout_samples is True.
+        Failures here must never reach the caller — wrap in try/except at call site.
+        """
+        samples = raw_activity_details.get("samples", [])
+        if not samples:
+            return []
+
+        summary = raw_activity_details.get("summary", {})
+        zone_offset = offset_to_iso(summary.get("startTimeOffsetInSeconds"))
+
+        result: list[TimeSeriesSampleCreate] = []
+        for sample in samples:
+            ts = sample.get("startTimeInSeconds")
+            if ts is None:
+                continue
+            recorded_at = datetime.fromtimestamp(ts, tz=timezone.utc)
+            for field, series_type in ACTIVITY_SAMPLE_SERIES:
+                value = sample.get(field)
+                if value is None:
+                    continue
+                result.append(
+                    TimeSeriesSampleCreate(
+                        user_id=user_id,
+                        source=self.provider_name,
+                        recorded_at=recorded_at,
+                        zone_offset=zone_offset,
+                        value=Decimal(str(value)),
+                        series_type=series_type,
+                    )
+                )
+        return result
 
     def save_activity_data(
         self,
@@ -967,10 +1155,10 @@ class Garmin247Data(Base247DataTemplate):
         try:
             created_record = event_record_service.create(db, record)
             detail.record_id = created_record.id
-            event_record_service.create_detail(db, detail, detail_type="workout")
+            event_record_service.create_detail(db, detail, detail_type=EventCategory.WORKOUT)
             return 1
         except Exception as e:
-            self.logger.debug(f"Activity may already exist: {e}")
+            logger.debug("Activity may already exist", provider="garmin", user_id=str(user_id), error=str(e))
             return 0
 
     # -------------------------------------------------------------------------
@@ -1027,7 +1215,6 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at = self._from_epoch_seconds(start_ts + offset_seconds)
                     samples.append(
                         TimeSeriesSampleCreate(
-                            id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
                             recorded_at=recorded_at,
@@ -1050,7 +1237,6 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at = self._from_epoch_seconds(start_ts + offset_seconds)
                     samples.append(
                         TimeSeriesSampleCreate(
-                            id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
                             recorded_at=recorded_at,
@@ -1063,22 +1249,6 @@ class Garmin247Data(Base247DataTemplate):
                     pass
 
         return samples
-
-    def save_stress_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_stress: dict[str, Any],
-    ) -> int:
-        """Save individual stress/body battery timeseries
-        and peak body battery health score from a stressDetails record."""
-        samples = self._build_stress_samples(user_id, raw_stress)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        if score := self._normalize_body_battery_health_score(user_id, raw_stress):
-            health_score_service.bulk_create(db, [score])
-            db.commit()
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Respiration Data - /wellness-api/rest/respiration
@@ -1105,7 +1275,6 @@ class Garmin247Data(Base247DataTemplate):
             recorded_at = self._from_epoch_seconds(start_ts)
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1116,8 +1285,7 @@ class Garmin247Data(Base247DataTemplate):
                 )
             )
 
-        # Individual respiration readings
-        respiration_values = raw_respiration.get("timeOffsetRespirationRateValues", {})
+        respiration_values = raw_respiration.get("timeOffsetEpochToBreaths", {})
         if respiration_values and isinstance(respiration_values, dict):
             for offset_str, resp_value in respiration_values.items():
                 try:
@@ -1127,7 +1295,6 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at = self._from_epoch_seconds(start_ts + offset_seconds)
                     samples.append(
                         TimeSeriesSampleCreate(
-                            id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
                             recorded_at=recorded_at,
@@ -1140,21 +1307,6 @@ class Garmin247Data(Base247DataTemplate):
                     pass
 
         return samples
-
-    def save_respiration_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_respiration: dict[str, Any],
-    ) -> int:
-        """Save respiration rate data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_respiration_samples(user_id, raw_respiration)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Pulse Ox Data - /wellness-api/rest/pulseOx
@@ -1181,7 +1333,6 @@ class Garmin247Data(Base247DataTemplate):
             recorded_at = self._from_epoch_seconds(start_ts)
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1203,7 +1354,6 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at = self._from_epoch_seconds(start_ts + offset_seconds)
                     samples.append(
                         TimeSeriesSampleCreate(
-                            id=uuid4(),
                             user_id=user_id,
                             source=self.provider_name,
                             recorded_at=recorded_at,
@@ -1217,21 +1367,6 @@ class Garmin247Data(Base247DataTemplate):
 
         return samples
 
-    def save_pulse_ox_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_pulse_ox: dict[str, Any],
-    ) -> int:
-        """Save SpO2 (blood oxygen saturation) data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_pulse_ox_samples(user_id, raw_pulse_ox)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
-
     # -------------------------------------------------------------------------
     # Blood Pressure - /wellness-api/rest/bloodPressures
     # -------------------------------------------------------------------------
@@ -1243,12 +1378,15 @@ class Garmin247Data(Base247DataTemplate):
     ) -> list[TimeSeriesSampleCreate]:
         """Build time series samples from blood pressure data (no DB interaction)."""
         samples: list[TimeSeriesSampleCreate] = []
-        measurement_ts = raw_bp.get("measurementTimestampGMT", 0)
+        # Garmin's bloodPressures webhook carries the timestamp as
+        # measurementTimeInSeconds (same as bodyComps). Fall back to the
+        # legacy field names for safety.
+        measurement_ts = (
+            raw_bp.get("measurementTimeInSeconds")
+            or raw_bp.get("measurementTimestampGMT")
+            or raw_bp.get("startTimeInSeconds", 0)
+        )
         summary_id = raw_bp.get("summaryId")
-
-        # Try alternative timestamp field
-        if not measurement_ts:
-            measurement_ts = raw_bp.get("startTimeInSeconds", 0)
 
         if not measurement_ts:
             return samples
@@ -1264,7 +1402,6 @@ class Garmin247Data(Base247DataTemplate):
         if systolic:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1280,7 +1417,6 @@ class Garmin247Data(Base247DataTemplate):
         if diastolic:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1292,21 +1428,6 @@ class Garmin247Data(Base247DataTemplate):
             )
 
         return samples
-
-    def save_blood_pressure_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_bp: dict[str, Any],
-    ) -> int:
-        """Save blood pressure data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_blood_pressure_samples(user_id, raw_bp)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # User Metrics - /wellness-api/rest/userMetrics
@@ -1325,9 +1446,8 @@ class Garmin247Data(Base247DataTemplate):
         if not calendar_date:
             return samples
 
-        try:
-            recorded_at = datetime.strptime(calendar_date, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
-        except ValueError:
+        recorded_at = self._from_calendar_date(calendar_date)
+        if recorded_at is None:
             return samples
 
         # VO2 max
@@ -1335,13 +1455,13 @@ class Garmin247Data(Base247DataTemplate):
         if vo2_max:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
                     value=Decimal(str(vo2_max)),
                     series_type=SeriesType.vo2_max,
                     external_id=summary_id,
+                    period=CalendarPeriod.of_date(recorded_at.date()),
                 )
             )
 
@@ -1350,32 +1470,17 @@ class Garmin247Data(Base247DataTemplate):
         if fitness_age:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
                     value=Decimal(str(fitness_age)),
                     series_type=SeriesType.garmin_fitness_age,
                     external_id=summary_id,
+                    period=CalendarPeriod.of_date(recorded_at.date()),
                 )
             )
 
         return samples
-
-    def save_user_metrics_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_metrics: dict[str, Any],
-    ) -> int:
-        """Save user metrics (VO2max, fitness age) to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_user_metrics_samples(user_id, raw_metrics)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Skin Temperature - /wellness-api/rest/skinTemp
@@ -1388,46 +1493,33 @@ class Garmin247Data(Base247DataTemplate):
     ) -> list[TimeSeriesSampleCreate]:
         """Build time series samples from skin temperature data (no DB interaction)."""
         samples: list[TimeSeriesSampleCreate] = []
-        start_ts = raw_skin_temp.get("startTimeInSeconds", 0)
+        calendar_date = raw_skin_temp.get("calendarDate")
         summary_id = raw_skin_temp.get("summaryId")
 
-        if not start_ts:
+        if not calendar_date:
             return samples
 
-        recorded_at = self._from_epoch_seconds(start_ts)
-        zone_offset = offset_to_iso(raw_skin_temp.get("startTimeOffsetInSeconds"))
+        # The measurement window often starts before midnight while Garmin calls the night by the morning.
+        recorded_at = self._from_calendar_date(calendar_date)
+        if recorded_at is None:
+            return samples
 
-        skin_temp = raw_skin_temp.get("skinTemperature")
-        if skin_temp is not None:
+        # Garmin reports the night as a deviation from the user's baseline, not a reading.
+        deviation = raw_skin_temp.get("avgDeviationCelsius")
+        if deviation is not None:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
-                    zone_offset=zone_offset,
-                    value=Decimal(str(skin_temp)),
-                    series_type=SeriesType.skin_temperature,
+                    value=Decimal(str(deviation)),
+                    series_type=SeriesType.skin_temperature_deviation,
                     external_id=summary_id,
+                    period=CalendarPeriod.of_date(recorded_at.date()),
                 )
             )
 
         return samples
-
-    def save_skin_temp_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_skin_temp: dict[str, Any],
-    ) -> int:
-        """Save skin temperature data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_skin_temp_samples(user_id, raw_skin_temp)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Health Snapshot - /wellness-api/rest/healthSnapshot
@@ -1455,7 +1547,6 @@ class Garmin247Data(Base247DataTemplate):
         if heart_rate := summaries.get("heart_rate", {}).get("avgValue"):
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1470,7 +1561,6 @@ class Garmin247Data(Base247DataTemplate):
         if rmssd := summaries.get("rmssd_hrv", {}).get("avgValue"):
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1485,7 +1575,6 @@ class Garmin247Data(Base247DataTemplate):
         if sdrr := summaries.get("sdrr_hrv", {}).get("avgValue"):
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1502,7 +1591,6 @@ class Garmin247Data(Base247DataTemplate):
         if stress is not None and stress >= 0:
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1517,7 +1605,6 @@ class Garmin247Data(Base247DataTemplate):
         if spo2 := summaries.get("pulse_ox", {}).get("avgValue"):
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1532,7 +1619,6 @@ class Garmin247Data(Base247DataTemplate):
         if respiration := summaries.get("respiration", {}).get("avgValue"):
             samples.append(
                 TimeSeriesSampleCreate(
-                    id=uuid4(),
                     user_id=user_id,
                     source=self.provider_name,
                     recorded_at=recorded_at,
@@ -1544,21 +1630,6 @@ class Garmin247Data(Base247DataTemplate):
             )
 
         return samples
-
-    def save_health_snapshot_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_snapshot: dict[str, Any],
-    ) -> int:
-        """Save health snapshot data to DataPointSeries.
-
-        Uses bulk_create with ON CONFLICT DO UPDATE for efficient upserts.
-        """
-        samples = self._build_health_snapshot_samples(user_id, raw_snapshot)
-        if samples:
-            self.data_point_repo.bulk_create(db, samples)
-        return len(samples)
 
     # -------------------------------------------------------------------------
     # Move IQ - /wellness-api/rest/moveiq
@@ -1585,7 +1656,7 @@ class Garmin247Data(Base247DataTemplate):
 
         return EventRecordCreate(
             id=uuid4(),
-            category="activity",
+            category=EventCategory.ACTIVITY,
             type=f"moveiq_{activity_type.lower()}",
             source_name="Garmin Move IQ",
             device_model=None,
@@ -1598,57 +1669,97 @@ class Garmin247Data(Base247DataTemplate):
             user_id=user_id,
         )
 
-    def save_moveiq_data(
-        self,
-        db: DbSession,
-        user_id: UUID,
-        raw_moveiq: dict[str, Any],
-    ) -> int:
-        """Save Move IQ auto-detected activities as EventRecords."""
-        record = self._build_moveiq_record(user_id, raw_moveiq)
-        if not record:
-            return 0
-
-        try:
-            event_record_service.create(db, record)
-            return 1
-        except Exception as e:
-            self.logger.debug(f"Move IQ record may already exist: {e}")
-            return 0
-
     # -------------------------------------------------------------------------
     # Menstrual Cycle Tracking - /wellness-api/rest/mct
     # -------------------------------------------------------------------------
 
-    def save_mct_data(
+    def _build_mct_record(
+        self,
+        user_id: UUID,
+        raw_mct: dict[str, Any],
+    ) -> tuple[EventRecordCreate, MenstrualCycleDetailCreate] | None:
+        """Build EventRecord + MenstrualCycleDetailCreate for a cycle summary (no DB interaction)."""
+        summary_id = raw_mct.get("summaryId")
+        period_start = raw_mct.get("periodStartDate")
+        if not summary_id or not period_start:
+            return None
+
+        try:
+            start_dt = datetime.strptime(period_start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
+
+        cycle_length = raw_mct.get("cycleLength") or raw_mct.get("predictedCycleLength")
+        end_dt = start_dt + timedelta(days=cycle_length) if cycle_length else start_dt
+        phase_type = (raw_mct.get("currentPhaseType") or "unknown").lower()
+        last_updated_ts = raw_mct.get("lastUpdatedTimeInSeconds")
+
+        record = EventRecordCreate(
+            id=uuid4(),
+            category=EventCategory.MENSTRUAL_CYCLE,
+            type=phase_type,
+            source_name="Garmin",
+            duration_seconds=cycle_length * 24 * 3600 if cycle_length else None,
+            start_datetime=start_dt,
+            end_datetime=end_dt,
+            external_id=summary_id,
+            source=self.provider_name,
+            provider=ProviderName.GARMIN,
+            user_id=user_id,
+        )
+
+        detail = MenstrualCycleDetailCreate(
+            record_id=record.id,
+            day_in_cycle=raw_mct.get("dayInCycle"),
+            current_phase=raw_mct.get("currentPhase"),
+            current_phase_type=raw_mct.get("currentPhaseType"),
+            length_of_current_phase=raw_mct.get("lengthOfCurrentPhase"),
+            days_until_next_phase=raw_mct.get("daysUntilNextPhase"),
+            predicted_cycle_length=raw_mct.get("predictedCycleLength"),
+            is_predicted_cycle=raw_mct.get("isPredictedCycle"),
+            cycle_length=raw_mct.get("cycleLength"),
+            last_updated_at=self._from_epoch_seconds(last_updated_ts) if last_updated_ts else None,
+            has_specified_cycle_length=raw_mct.get("hasSpecifiedCycleLength"),
+            has_specified_period_length=raw_mct.get("hasSpecifiedPeriodLength"),
+            period_length=raw_mct.get("periodLength"),
+            fertile_window_start=raw_mct.get("fertileWindowStart"),
+            length_of_fertile_window=raw_mct.get("lengthOfFertileWindow"),
+            pregnancy_snapshot=[s] if (s := raw_mct.get("pregnancySnapshot")) else None,
+        )
+
+        return record, detail
+
+    def _save_fit_workout_fields(
         self,
         db: DbSession,
         user_id: UUID,
-        raw_mct: dict[str, Any],
-    ) -> int:
-        """Save menstrual cycle tracking data.
+        activity_id: str,
+        segments: list[dict],
+        hr_zones: dict | None = None,
+        power_zones: dict | None = None,
+    ) -> None:
+        """Update workout_details fields derived from the FIT file.
 
-        MCT data includes cycle day, phase, and symptoms.
-        Currently stored as log entry; expand as needed.
-
-        Args:
-            db: Database session
-            user_id: User ID
-            raw_mct: Raw MCT data from Garmin API
-
-        Returns:
-            0 (logging only for now)
+        No-op if the event_record doesn't exist yet (activityFiles arrived before
+        activityDetails). activityDetails is always processed first within the same
+        webhook because WELLNESS_TYPES orders it before activityFiles.
         """
-        # MCT data structure is complex and user-sensitive
-        # For now, just log that we received it; expand implementation as needed
-        calendar_date = raw_mct.get("calendarDate")
-        cycle_day = raw_mct.get("dayInCycle")
-
-        if calendar_date:
-            self.logger.debug(f"MCT data received for user {user_id}: date={calendar_date}, day={cycle_day}")
-
-        # TODO: Implement proper MCT storage if needed
-        return 0
+        record = self.event_record_repo.get_by_external_id(db, user_id, activity_id, source=self.provider_name)
+        if record is None:
+            logger.warning(
+                "No event_record found for activityFiles — FIT workout fields not saved",
+                provider="garmin",
+                task="_save_fit_workout_fields",
+                user_id=str(user_id),
+                activity_id=activity_id,
+            )
+            return
+        fields: dict = {"segments": segments}
+        if hr_zones is not None:
+            fields["hr_zones"] = hr_zones
+        if power_zones is not None:
+            fields["power_zones"] = power_zones
+        self.event_record_detail_repo.update_workout_fields(db, record.id, fields)
 
     # -------------------------------------------------------------------------
     # Batch Processing (for webhook handlers)
@@ -1660,7 +1771,7 @@ class Garmin247Data(Base247DataTemplate):
         user_id: UUID,
         summary_type: str,
         items: list[dict[str, Any]],
-    ) -> int:
+    ) -> WriteCounts:
         """Process a batch of webhook items with minimal DB round-trips.
 
         Accumulates all samples/records across all items, then performs
@@ -1673,25 +1784,31 @@ class Garmin247Data(Base247DataTemplate):
             items: List of raw items from webhook payload
 
         Returns:
-            Number of data points saved
+            Rows written across samples, event records and health scores, split
+            into new vs updated.
         """
         all_samples: list[TimeSeriesSampleCreate] = []
         all_records: list[EventRecordCreate] = []
         all_workout_details: list[EventRecordDetailCreate] = []
         all_sleep_details: list[EventRecordDetailCreate] = []
+        all_mct_details: list[MenstrualCycleDetailCreate] = []
         all_health_scores: list[HealthScoreCreate] = []
+        sleep_scores: dict[str | UUID, tuple[UUID | None, HealthScoreCreate | None]] = {}
+        stored: dict[UUID, UUID] = {}
+        body_battery_peaks: list[HealthScoreCreate] = []
+        epoch_items: list[dict[str, Any]] = []
 
         for item in items:
             try:
-                # DataPointSeries types - accumulate samples
+                # SeriesSample types - accumulate samples
                 match summary_type:
                     case "dailies":
                         normalized, health_scores = self.normalize_dailies(item, user_id)
                         all_samples.extend(self._build_dailies_samples(user_id, normalized))
                         all_health_scores.extend(health_scores)
                     case "epochs":
-                        normalized = self.normalize_epochs([item], user_id)
-                        all_samples.extend(self._build_epochs_samples(user_id, normalized))
+                        # Normalized together after the loop, so a slot's activity types are summed.
+                        epoch_items.append(item)
                     case "bodyComps":
                         all_samples.extend(self._build_body_comp_samples(user_id, item))
                     case "hrv":
@@ -1699,7 +1816,7 @@ class Garmin247Data(Base247DataTemplate):
                     case "stressDetails":
                         all_samples.extend(self._build_stress_samples(user_id, item))
                         if score := self._normalize_body_battery_health_score(user_id, item):
-                            all_health_scores.append(score)
+                            body_battery_peaks.append(score)
                     case "allDayRespiration":
                         all_samples.extend(self._build_respiration_samples(user_id, item))
                     case "pulseox":
@@ -1717,65 +1834,218 @@ class Garmin247Data(Base247DataTemplate):
                     case "sleeps":
                         normalized, health_score = self.normalize_sleep(item, user_id)
                         result = self._build_sleep_record(user_id, normalized)
+                        record_id = None
                         if result:
                             record, detail = result
+                            record_id = record.id
                             all_records.append(record)
                             all_sleep_details.append(detail)
-                        if health_score:
-                            all_health_scores.append(health_score)
-                    case "activities" | "activityDetails":
+                        # Several deliveries of one night in a batch: the last one stands, with its score or without
+                        sleep_scores[normalized.get("garmin_summary_id") or uuid4()] = (record_id, health_score)
+                        for raw_nap in normalized.get("naps", []):
+                            nap_result = self._build_nap_record(
+                                raw_nap, user_id, normalized.get("garmin_summary_id"), normalized.get("validation")
+                            )
+                            if nap_result:
+                                nap_record, nap_detail = nap_result
+                                all_records.append(nap_record)
+                                all_sleep_details.append(nap_detail)
+                    case "activities":
                         result = self._build_activity_record(user_id, item)
                         if result:
                             record, detail = result
                             all_records.append(record)
                             all_workout_details.append(detail)
+                    case "activityDetails":
+                        # activityDetails items nest summary data one level deeper.
+                        result = self._build_activity_record(user_id, item.get("summary", {}))
+                        if result:
+                            record, detail = result
+                            all_records.append(record)
+                            all_workout_details.append(detail)
+                        if settings.ingest_workout_samples:
+                            try:
+                                all_samples.extend(self._build_activity_samples(user_id, item))
+                            except Exception as e:
+                                activity_id = item.get("activityId") or item.get("summary", {}).get("activityId")
+                                logger.warning(
+                                    "Failed to build activity samples, skipping",
+                                    provider="garmin",
+                                    task="process_items_batch",
+                                    user_id=str(user_id),
+                                    activity_id=activity_id,
+                                    error=str(e),
+                                )
+                    case "activityFiles":
+                        if item.get("fileType") != "FIT":
+                            continue
+                        # FIT is always downloaded: segments (laps/splits/lengths) are core
+                        # workout data, like avg_hr or distance, not a feature flag concern.
+                        # activityDetails is also always processed without a flag.
+                        callback_url = item.get("callbackURL")
+                        if not callback_url:
+                            continue
+                        activity_id = str(item.get("activityId", ""))
+                        if not _is_garmin_url(callback_url):
+                            logger.warning(
+                                "Skipped FIT download from a non-Garmin host",
+                                provider="garmin",
+                                task="process_items_batch",
+                                user_id=str(user_id),
+                                activity_id=activity_id,
+                                host=urlparse(callback_url).hostname,
+                            )
+                            continue
+                        try:
+                            fit_bytes = download_binary_content(
+                                db=db,
+                                user_id=user_id,
+                                connection_repo=self.connection_repo,
+                                oauth=self.oauth,
+                                provider_name=self.provider_name,
+                                url=callback_url,
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to download FIT file",
+                                provider="garmin",
+                                task="process_items_batch",
+                                user_id=str(user_id),
+                                activity_id=activity_id,
+                                error=str(e),
+                            )
+                            continue
+                        store_fit_file(
+                            provider=self.provider_name,
+                            fit_bytes=fit_bytes,
+                            user_id=str(user_id),
+                            activity_id=activity_id,
+                        )
+                        try:
+                            fit_result = parse_fit_file(fit_bytes, user_id, source=self.provider_name)
+                        except Exception as e:
+                            logger.warning(
+                                "Failed to parse FIT file",
+                                provider="garmin",
+                                task="process_items_batch",
+                                user_id=str(user_id),
+                                activity_id=activity_id,
+                                error=str(e),
+                            )
+                            continue
+                        if fit_result.segments or fit_result.hr_zones or fit_result.power_zones:
+                            try:
+                                self._save_fit_workout_fields(
+                                    db,
+                                    user_id,
+                                    activity_id,
+                                    fit_result.segments,
+                                    hr_zones=fit_result.hr_zones.model_dump() if fit_result.hr_zones else None,
+                                    power_zones=fit_result.power_zones.model_dump() if fit_result.power_zones else None,
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "Failed to save FIT workout fields",
+                                    provider="garmin",
+                                    task="process_items_batch",
+                                    user_id=str(user_id),
+                                    activity_id=activity_id,
+                                    error=str(e),
+                                )
+                        fit_samples: list[TimeSeriesSampleCreate] = []
+                        if settings.ingest_workout_samples:
+                            fit_samples = [
+                                s for s in fit_result.samples if s.series_type not in _ACTIVITY_DETAILS_SERIES_TYPES
+                            ]
+                            all_samples.extend(fit_samples)
+                        logger.info(
+                            "Parsed FIT file",
+                            provider="garmin",
+                            task="process_items_batch",
+                            user_id=str(user_id),
+                            activity_id=activity_id,
+                            segments=len(fit_result.segments),
+                            samples=len(fit_samples),
+                        )
+
                     case "moveIQActivities":
                         record = self._build_moveiq_record(user_id, item)
                         if record:
                             all_records.append(record)
-
-                    # No-op types
                     case "mct":
-                        self.save_mct_data(db, user_id, item)
+                        result = self._build_mct_record(user_id, item)
+                        if result:
+                            record, detail = result
+                            all_records.append(record)
+                            all_mct_details.append(detail)
 
             except Exception as e:
-                log_structured(
-                    self.logger,
-                    "warning",
-                    f"Error building batch item for {summary_type}: {e}",
+                logger.warning(
+                    "Error building batch item",
                     provider="garmin",
                     task="process_items_batch",
                     user_id=str(user_id),
+                    summary_type=summary_type,
+                    error=str(e),
                 )
 
-        count = 0
+        if epoch_items:
+            all_samples.extend(self._build_epochs_samples(user_id, self.normalize_epochs(epoch_items, user_id, db)))
 
-        # Single bulk insert for DataPointSeries
+        count = WriteCounts(0, 0)
+
+        # Single bulk insert for SeriesSample
         if all_samples:
-            self.data_point_repo.bulk_create(db, all_samples)
-            count += len(all_samples)
+            count += self.data_point_repo.bulk_create(db, all_samples)
 
         # Single bulk insert for EventRecords
         if all_records:
-            inserted_ids = event_record_service.bulk_create(db, all_records)
+            stored = event_record_service.bulk_create(db, all_records)
             db.flush()
 
-            inserted_set = set(inserted_ids)
+            inserted_set = {record_id for record_id, stored_id in stored.items() if record_id == stored_id}
 
-            # Bulk create sleep details for actually inserted records
-            sleep_details = [d for d in all_sleep_details if d.record_id in inserted_set]
+            # Sleep details also refresh the stored nights matched on external_id
+            sleep_details = [
+                d.model_copy(update={"record_id": stored[d.record_id]})
+                for d in all_sleep_details
+                if d.record_id in stored
+            ]
             if sleep_details:
-                event_record_service.bulk_create_details(db, sleep_details, detail_type="sleep")
+                event_record_service.bulk_create_details(
+                    db, sleep_details, detail_type=EventCategory.SLEEP, created=inserted_set
+                )
 
-            # Bulk create workout details for actually inserted records
-            workout_details = [d for d in all_workout_details if d.record_id in inserted_set]
+            # Workout details also refresh the stored workouts matched on external_id
+            workout_details = [
+                d.model_copy(update={"record_id": stored[d.record_id]})
+                for d in all_workout_details
+                if d.record_id in stored
+            ]
             if workout_details:
-                event_record_service.bulk_create_details(db, workout_details, detail_type="workout")
+                event_record_service.bulk_create_details(
+                    db, workout_details, detail_type=EventCategory.WORKOUT, created=inserted_set
+                )
 
-            count += len(inserted_ids)
+            # Bulk create MCT details for actually inserted records
+            mct_details = [d for d in all_mct_details if d.record_id in inserted_set]
+            if mct_details:
+                event_record_service.bulk_create_details(db, mct_details, detail_type=EventCategory.MENSTRUAL_CYCLE)  # ty:ignore[invalid-argument-type]
 
+            count += WriteCounts(len(inserted_set), 0)
+
+        # A night's score is not written for a delivery that was not stored
+        all_health_scores.extend(
+            score
+            for record_id, score in sleep_scores.values()
+            if score is not None and (record_id is None or record_id in stored)
+        )
         if all_health_scores:
-            health_score_service.bulk_create(db, all_health_scores)
+            count += health_score_service.bulk_create(db, all_health_scores)
+            db.commit()
+        if body_battery_peaks:
+            # A day may already hold a lower peak from an earlier push
+            count += health_score_service.bulk_create_keeping_highest(db, body_battery_peaks)
             db.commit()
 
         return count
@@ -1837,7 +2107,7 @@ class Garmin247Data(Base247DataTemplate):
         self,
         raw_stats: dict[str, Any],
         user_id: UUID,
-    ) -> tuple[dict[str, Any], list[HealthScoreCreate]]:  # ty:ignore[invalid-method-override]
+    ) -> tuple[dict[str, Any], list[HealthScoreCreate]]:  # ty:ignore[incompatible-method-override]
         """Delegate to normalize_dailies."""
         return self.normalize_dailies(raw_stats, user_id)
 
@@ -1852,7 +2122,7 @@ class Garmin247Data(Base247DataTemplate):
         start_time: datetime | str | None = None,
         end_time: datetime | str | None = None,
         is_first_sync: bool = False,
-    ) -> dict[str, Any]:
+    ) -> Sync247Result:
         """No-op: Garmin 247 data arrives via webhooks.
 
         REST/summary endpoints are not used. Historical data is fetched
@@ -1866,11 +2136,7 @@ class Garmin247Data(Base247DataTemplate):
             is_first_sync: Unused (kept for interface compatibility)
 
         Returns:
-            Dict indicating data arrives via webhooks
+            An empty result: data arrives by push
         """
-        self.logger.info(f"Garmin 247 data for user {user_id} arrives via webhooks (no REST fetch)")
-        return {
-            "sync_complete": True,
-            "total_saved": 0,
-            "message": "Garmin data arrives via webhooks. No REST fetch performed.",
-        }
+        logger.info("Garmin 247 data arrives via webhooks (no REST fetch)", provider="garmin", user_id=str(user_id))
+        return Sync247Result(provider=self.provider_name)

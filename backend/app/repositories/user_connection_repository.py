@@ -1,21 +1,24 @@
 from datetime import datetime, timedelta, timezone
-from logging import getLogger
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import CursorResult, and_, func, select, update
+from sqlalchemy import CursorResult, and_, func, or_, select, tuple_, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Query
 from sqlalchemy.orm.exc import MultipleResultsFound
 
 from app.database import DbSession
 from app.models import UserConnection
 from app.repositories.repositories import CrudRepository
 from app.schemas.auth import ConnectionStatus
+from app.schemas.enums import SdkConnectionOutcome
 from app.schemas.model_crud.user_management import (
     UserConnectionCreate,
     UserConnectionUpdate,
 )
+from app.utils.structured_logging import get_logger
 
-logger = getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCreate, UserConnectionUpdate]):
@@ -115,6 +118,40 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
             .one_or_none()
         )
 
+    def _active_by_provider_external_id(
+        self, db_session: DbSession, provider: str, provider_user_id: str
+    ) -> Query[UserConnection]:
+        """Base query: active connections for a given (provider, provider_user_id) pair.
+
+        Ordered by created_at asc, id asc so the oldest connection is always
+        index 0 — stable primary attribution in webhook fan-out across query
+        plans and restarts.
+        """
+        return (
+            db_session.query(self.model)
+            .filter(
+                and_(
+                    self.model.provider == provider,
+                    self.model.provider_user_id == provider_user_id,
+                    self.model.status == ConnectionStatus.ACTIVE,
+                )
+            )
+            .order_by(self.model.created_at.asc(), self.model.id.asc())
+        )
+
+    def get_all_by_provider_user_id(
+        self,
+        db_session: DbSession,
+        provider: str,
+        provider_user_id: str,
+    ) -> list[UserConnection]:
+        """Get all active connections sharing the same external provider account.
+
+        Used for multi-account sync fan-out: one provider account connected to
+        several OpenWearables profiles.
+        """
+        return self._active_by_provider_external_id(db_session, provider, provider_user_id).all()
+
     def get_by_provider_user_id(
         self,
         db_session: DbSession,
@@ -127,33 +164,14 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         and need to find our internal user.
         """
         try:
-            return (
-                db_session.query(self.model)
-                .filter(
-                    and_(
-                        self.model.provider == provider,
-                        self.model.provider_user_id == provider_user_id,
-                        self.model.status == ConnectionStatus.ACTIVE,
-                    ),
-                )
-                .one_or_none()
-            )
+            return self._active_by_provider_external_id(db_session, provider, provider_user_id).one_or_none()
         except MultipleResultsFound:
             logger.warning(
                 "Multiple active connections found for provider_user_id — returning first",
-                extra={"provider": provider, "provider_user_id": provider_user_id},
+                provider=provider,
+                provider_user_id=provider_user_id,
             )
-            return (
-                db_session.query(self.model)
-                .filter(
-                    and_(
-                        self.model.provider == provider,
-                        self.model.provider_user_id == provider_user_id,
-                        self.model.status == ConnectionStatus.ACTIVE,
-                    ),
-                )
-                .first()
-            )
+            return self._active_by_provider_external_id(db_session, provider, provider_user_id).first()
 
     def get_by_provider_username(
         self,
@@ -181,7 +199,7 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         except MultipleResultsFound:
             logger.warning(
                 "Multiple active connections found for provider_username — returning first",
-                extra={"provider": provider, "provider_username": provider_username},
+                provider=provider,
             )
             return (
                 db_session.query(self.model)
@@ -194,6 +212,34 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
                 )
                 .first()
             )
+
+    def get_linked_user_ids(
+        self,
+        db_session: DbSession,
+        exclude_user_id: UUID,
+        provider_pairs: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], list[UUID]]:
+        """For a list of (provider, provider_user_id) pairs, return other active OW users
+        sharing the same external account, grouped by pair."""
+        if not provider_pairs:
+            return {}
+        rows = (
+            db_session.query(self.model.provider, self.model.provider_user_id, self.model.user_id)
+            .filter(
+                and_(
+                    self.model.status == ConnectionStatus.ACTIVE,
+                    self.model.user_id != exclude_user_id,
+                    tuple_(self.model.provider, self.model.provider_user_id).in_(provider_pairs),
+                )
+            )
+            .all()
+        )
+        result: dict[tuple[str, str], list[UUID]] = {}
+        for provider, provider_user_id, linked_user_id in rows:
+            if provider_user_id is None:
+                continue
+            result.setdefault((provider, provider_user_id), []).append(linked_user_id)
+        return result
 
     def get_by_user_id(
         self,
@@ -226,7 +272,12 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         )
 
     def disconnect(self, db_session: DbSession, user_id: UUID, provider: str) -> int:
-        """Disconnect a provider in a single UPDATE query. Returns number of rows updated."""
+        """Revoke a provider connection and clear its tokens.
+
+        Returns the number of connections that went from non-revoked to revoked. Tokens are
+        cleared even on an already revoked connection, e.g. one revoked by a failed token
+        refresh during provider deregistration.
+        """
         result = cast(
             CursorResult[tuple[()]],
             db_session.execute(
@@ -246,6 +297,17 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
                     updated_at=datetime.now(timezone.utc),
                 ),
             ),
+        )
+        db_session.execute(
+            update(UserConnection)
+            .where(
+                and_(
+                    UserConnection.user_id == user_id,
+                    UserConnection.provider == provider,
+                    or_(UserConnection.access_token.is_not(None), UserConnection.refresh_token.is_not(None)),
+                ),
+            )
+            .values(access_token=None, refresh_token=None, token_expires_at=None),
         )
         db_session.commit()
         return result.rowcount
@@ -298,6 +360,8 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         provider_user_id: str | None = None,
         provider_username: str | None = None,
         scope: str | None = None,
+        *,
+        clear_scope: bool = False,
     ) -> UserConnection:
         """Update connection with new tokens and user info."""
         connection.access_token = access_token
@@ -311,6 +375,8 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
             connection.provider_username = provider_username
         if scope and connection.scope != scope:
             connection.scope = scope
+        elif clear_scope:
+            connection.scope = None
 
         connection.status = ConnectionStatus.ACTIVE
         connection.updated_at = datetime.now(timezone.utc)
@@ -318,6 +384,10 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         db_session.commit()
         db_session.refresh(connection)
         return connection
+
+    def reload_tokens(self, db_session: DbSession, connection: UserConnection) -> None:
+        """Re-read the token columns another worker may have written, keeping unflushed changes to the rest."""
+        db_session.refresh(connection, attribute_names=["access_token", "refresh_token", "token_expires_at"])
 
     def update_last_synced_at(self, db_session: DbSession, connection: UserConnection) -> UserConnection:
         """Update the last synced timestamp."""
@@ -340,51 +410,71 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
             .all()
         )
 
-    def get_all_active_users(self, db_session: DbSession) -> list[UUID]:
-        """Get all unique user IDs that have active connections."""
-        return [
-            row.user_id
-            for row in db_session.query(self.model.user_id)
-            .filter(self.model.status == ConnectionStatus.ACTIVE)
-            .distinct()
+    def get_all_active_by_provider(self, db_session: DbSession, provider: str) -> list[UserConnection]:
+        return (
+            db_session.query(self.model)
+            .filter(
+                and_(
+                    self.model.provider == provider,
+                    self.model.status == ConnectionStatus.ACTIVE,
+                ),
+            )
             .all()
-        ]
+        )
+
+    def get_all_active_users(self, db_session: DbSession, providers: list[str] | None = None) -> list[UUID]:
+        """Unique user IDs with an active connection, optionally only to one of ``providers``."""
+        query = db_session.query(self.model.user_id).filter(self.model.status == ConnectionStatus.ACTIVE)
+        if providers is not None:
+            query = query.filter(self.model.provider.in_(providers))
+        return [row.user_id for row in query.distinct().all()]
 
     def ensure_sdk_connection(
         self,
         db_session: DbSession,
         user_id: UUID,
         provider: str,
-    ) -> UserConnection:
+    ) -> tuple[UserConnection, SdkConnectionOutcome]:
         """Ensure an SDK-based connection exists for a user and provider.
 
         SDK-based providers (like Apple Health) don't use OAuth tokens.
         This method creates or returns an existing connection without tokens.
+
+        Returns the connection and which branch was taken, so the caller can emit
+        ``connection.created`` only on a real state change. The upload path calls
+        this on every batch, so EXISTING must stay silent.
         """
         existing = self.get_by_user_and_provider(db_session, user_id, provider)
-        if existing:
-            # Reactivate if revoked
-            if existing.status != ConnectionStatus.ACTIVE:
-                existing.status = ConnectionStatus.ACTIVE
-                existing.updated_at = datetime.now(timezone.utc)
-                db_session.add(existing)
-                db_session.commit()
-                db_session.refresh(existing)
-            return existing
+        if existing is None:
+            # Create new SDK connection (no tokens needed). A user's first batches can be processed
+            # at once and all find no row above, so the insert must not fail when another one wins.
+            now = datetime.now(timezone.utc)
+            connection = db_session.scalars(
+                insert(self.model)
+                .values(
+                    id=uuid4(),
+                    user_id=user_id,
+                    provider=provider,
+                    status=ConnectionStatus.ACTIVE,
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_nothing(index_elements=["user_id", "provider"])
+                .returning(self.model)
+            ).one_or_none()
+            db_session.commit()
+            if connection is not None:
+                db_session.refresh(connection)
+                return connection, SdkConnectionOutcome.CREATED
+            # Another batch won the insert. Its row may have been revoked since, so check it below.
+            existing = cast(UserConnection, self.get_by_user_and_provider(db_session, user_id, provider))
 
-        # Create new SDK connection (no tokens needed)
-        connection = UserConnection(
-            id=uuid4(),
-            user_id=user_id,
-            provider=provider,
-            access_token=None,
-            refresh_token=None,
-            token_expires_at=None,
-            status=ConnectionStatus.ACTIVE,
-            created_at=datetime.now(timezone.utc),
-            updated_at=datetime.now(timezone.utc),
-        )
-        db_session.add(connection)
-        db_session.commit()
-        db_session.refresh(connection)
-        return connection
+        # Reactivate if revoked
+        if existing.status != ConnectionStatus.ACTIVE:
+            existing.status = ConnectionStatus.ACTIVE
+            existing.updated_at = datetime.now(timezone.utc)
+            db_session.add(existing)
+            db_session.commit()
+            db_session.refresh(existing)
+            return existing, SdkConnectionOutcome.REACTIVATED
+        return existing, SdkConnectionOutcome.EXISTING

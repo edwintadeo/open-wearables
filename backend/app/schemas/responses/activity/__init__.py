@@ -2,21 +2,24 @@ from .data_point_responses import (
     ActiveMinutesResult,
     ActivityAggregateResult,
     IntensityMinutesResult,
+    SeriesStats,
     TimeSeriesSample,
 )
 from .events import (
+    Macros,
     Meal,
     Measurement,
+    MenstrualCycleRecord,
+    NutrientValue,
+    ReproductiveHealthRecord,
     SleepSession,
+    SleepTotals,
     Workout,
-    WorkoutDetailed,
-)
-from .resilience import (
-    DailyHrvScore,
-    HrvCvScoreResult,
+    WorkoutTotals,
 )
 from .summaries import (
     ActivitySummary,
+    ActivityTotals,
     BloodPressure,
     BodyAveraged,
     BodyLatest,
@@ -25,27 +28,32 @@ from .summaries import (
     HeartRateStats,
     IntensityMinutes,
     RecoverySummary,
+    SleepSessionSummary,
     SleepStagesSummary,
     SleepSummary,
 )
 
 __all__ = [
-    # Resilience scores
-    "DailyHrvScore",
-    "HrvCvScoreResult",
     # Data point responses
+    "SeriesStats",
     "TimeSeriesSample",
     "ActivityAggregateResult",
     "ActiveMinutesResult",
     "IntensityMinutesResult",
     # Events
     "Workout",
-    "WorkoutDetailed",
+    "WorkoutTotals",
     "Meal",
+    "Macros",
+    "NutrientValue",
     "Measurement",
+    "MenstrualCycleRecord",
+    "ReproductiveHealthRecord",
     "SleepSession",
+    "SleepTotals",
     # Summaries
     "ActivitySummary",
+    "ActivityTotals",
     "BodySummary",
     "BloodPressure",
     "BodyAveraged",
@@ -55,5 +63,6 @@ __all__ = [
     "IntensityMinutes",
     "RecoverySummary",
     "SleepSummary",
+    "SleepSessionSummary",
     "SleepStagesSummary",
 ]

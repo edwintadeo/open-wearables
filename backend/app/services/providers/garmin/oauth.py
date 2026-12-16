@@ -1,5 +1,3 @@
-import logging
-
 import httpx
 
 from app.config import settings
@@ -13,8 +11,24 @@ from app.schemas.model_crud.credentials import (
     ProviderEndpoints,
 )
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.utils.structured_logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+GARMIN_PERMISSION_SUFFIXES: tuple[str, ...] = ("_EXPORT", "_IMPORT")
+
+
+def is_garmin_permission_scope(scope: str | None) -> bool:
+    """Return True if ``scope`` contains Garmin API permissions rather than OAuth token scopes.
+
+    Garmin's ``/user/permissions`` endpoint and ``userPermissionsChange`` webhooks use
+    ``*_EXPORT`` / ``*_IMPORT`` identifiers (e.g. ``ACTIVITY_EXPORT``, ``HEALTH_EXPORT``,
+    ``HISTORICAL_DATA_EXPORT``), whereas Garmin OAuth token responses return ``*_READ`` /
+    ``*_WRITE`` scopes (e.g. ``PARTNER_READ``, ``CONNECT_READ``).
+    """
+    if not scope:
+        return False
+    return any(token.endswith(GARMIN_PERMISSION_SUFFIXES) for token in scope.split())
 
 
 class GarminOAuth(BaseOAuthTemplate):
@@ -38,8 +52,14 @@ class GarminOAuth(BaseOAuthTemplate):
 
     use_pkce = True
     auth_method = AuthenticationMethod.BODY
+    # Garmin API permissions come from /user/permissions and userPermissionsChange webhooks,
+    # not from OAuth token scopes (e.g. PARTNER_READ/CONNECT_READ).
+    use_token_scope_fallback = False
 
-    def deregister_user(self, access_token: str) -> None:
+    def _is_valid_stored_scope(self, scope: str) -> bool:
+        return is_garmin_permission_scope(scope)
+
+    def deregister_user(self, access_token: str, provider_user_id: str | None = None) -> None:
         """Call Garmin's user deregistration endpoint to remove the app association."""
         response = httpx.delete(
             f"{self.api_base_url}/partner-gateway/rest/user/registration",
@@ -48,12 +68,21 @@ class GarminOAuth(BaseOAuthTemplate):
         )
         response.raise_for_status()
 
+    def get_user_id(self, access_token: str) -> str | None:
+        response = httpx.get(
+            f"{self.api_base_url}/partner-gateway/rest/user/id",
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=30.0,
+        )
+        response.raise_for_status()
+        return response.json().get("userId")
+
     def _get_provider_user_info(self, token_response: OAuthTokenResponse, user_id: str) -> dict[str, str | None]:
         """Fetches Garmin user ID and API permissions."""
         # Fetch user ID (critical - fail returns all None)
         try:
             user_id_response = httpx.get(
-                f"{self.api_base_url}/wellness-api/rest/user/id",
+                f"{self.api_base_url}/partner-gateway/rest/user/id",
                 headers={"Authorization": f"Bearer {token_response.access_token}"},
                 timeout=30.0,
             )
@@ -66,7 +95,7 @@ class GarminOAuth(BaseOAuthTemplate):
         scope: str | None = None
         try:
             permissions_response = httpx.get(
-                f"{self.api_base_url}/wellness-api/rest/user/permissions",
+                f"{self.api_base_url}/partner-gateway/rest/user/permissions",
                 headers={"Authorization": f"Bearer {token_response.access_token}"},
                 timeout=30.0,
             )
@@ -76,11 +105,12 @@ class GarminOAuth(BaseOAuthTemplate):
             permissions = data.get("permissions", [])
             if permissions:
                 scope = " ".join(sorted(permissions))
-        except Exception:
+        except Exception as e:
             logger.warning(
-                "Failed to fetch Garmin permissions for user %s, will retry via webhook",
-                provider_user_id,
-                exc_info=True,
+                "Failed to fetch Garmin permissions, will retry via webhook",
+                provider="garmin",
+                provider_user_id=provider_user_id,
+                exc_info=e,
             )
 
         return {"user_id": provider_user_id, "username": None, "scope": scope}

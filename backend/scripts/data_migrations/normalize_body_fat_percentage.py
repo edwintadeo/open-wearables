@@ -23,15 +23,15 @@ SERIES_TYPE_CODE = "body_fat_percentage"
 
 _AFFECTED_COUNT = text("""
     SELECT COUNT(*)
-    FROM data_point_series dps
+    FROM series_sample dps
     JOIN series_type_definition std ON std.id = dps.series_type_definition_id
     WHERE std.code = :code
       AND dps.value > 100
 """)
 
 _SAMPLE_ROWS = text("""
-    SELECT dps.id, dps.value, dps.value / 100 AS corrected, ds.provider, dps.recorded_at
-    FROM data_point_series dps
+    SELECT dps.data_source_id, dps.value, dps.value / 100 AS corrected, ds.provider, dps.recorded_at
+    FROM series_sample dps
     JOIN series_type_definition std ON std.id = dps.series_type_definition_id
     JOIN data_source ds ON ds.id = dps.data_source_id
     WHERE std.code = :code
@@ -41,7 +41,7 @@ _SAMPLE_ROWS = text("""
 """)
 
 _UPDATE = text("""
-    UPDATE data_point_series dps
+    UPDATE series_sample dps
     SET value = dps.value / 100
     FROM series_type_definition std
     WHERE std.id = dps.series_type_definition_id
@@ -61,10 +61,13 @@ def main(dry_run: bool) -> None:
         print(f"Rows with body_fat_percentage > 100: {count}")
 
         rows = db.execute(_SAMPLE_ROWS, {"code": SERIES_TYPE_CODE}).fetchall()
-        print(f"\n{'ID':<38} {'Provider':<12} {'Current':>10} {'Corrected':>10}  Recorded at")
+        print(f"\n{'Source':<38} {'Provider':<12} {'Current':>10} {'Corrected':>10}  Recorded at")
         print("-" * 95)
         for row in rows:
-            print(f"{row.id!s:<38} {row.provider:<12} {row.value:>10.3f} {row.corrected:>10.3f}  {row.recorded_at}")
+            print(
+                f"{row.data_source_id!s:<38} {row.provider:<12} {row.value:>10.3f} {row.corrected:>10.3f}"
+                f"  {row.recorded_at}"
+            )
         if count > 20:
             print(f"  ... and {count - 20} more")
 

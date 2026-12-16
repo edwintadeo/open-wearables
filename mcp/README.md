@@ -1,5 +1,7 @@
 # Open Wearables MCP Server
 
+[![Open Wearables MCP server](https://glama.ai/mcp/servers/the-momentum/open-wearables/badges/score.svg)](https://glama.ai/mcp/servers/the-momentum/open-wearables)
+
 MCP (Model Context Protocol) server for Open Wearables, enabling AI assistants like Claude Desktop and Cursor to query wearable health data through natural language.
 
 ## Features
@@ -9,6 +11,7 @@ MCP (Model Context Protocol) server for Open Wearables, enabling AI assistants l
 - **get_sleep_summary**: Get sleep data for a user within a date range
 - **get_workout_events**: Get workout/exercise sessions for a user within a date range
 - **get_timeseries**: Get granular time-series samples (weight, SpO2, HRV, intraday heart rate, etc.)
+- **get_menstrual_cycles**: Get menstrual cycle records (cycle day, phase, period and cycle lengths)
 
 ## Prerequisites
 
@@ -162,8 +165,19 @@ Get sleep summaries for a user within a date range.
       "date": "2026-02-03",
       "start_datetime": "2026-02-03T23:15:00+00:00",
       "end_datetime": "2026-02-04T07:30:00+00:00",
-      "duration_minutes": 495,
-      "duration_formatted": "8h 15m",
+      "zone_offset": "+00:00",
+      "duration_minutes": 465,
+      "total_duration_minutes": 490,
+      "time_in_bed_minutes": 495,
+      "efficiency_percent": 93.9,
+      "stages": {
+        "awake_minutes": 30,
+        "light_minutes": 235,
+        "deep_minutes": 90,
+        "rem_minutes": 140
+      },
+      "nap_count": 1,
+      "nap_duration_minutes": 25,
       "source": "whoop"
     }
   ],
@@ -171,12 +185,16 @@ Get sleep summaries for a user within a date range.
     "total_nights": 7,
     "nights_with_data": 6,
     "avg_duration_minutes": 465,
-    "avg_duration_formatted": "7h 45m",
     "min_duration_minutes": 360,
     "max_duration_minutes": 540
   }
 }
 ```
+
+Each record carries every field the backend returns for that day, so `stages`
+(and the other per-day metrics) are passed through rather than dropped. Fields a
+provider does not report are `null` - `stages` is null for wearables without
+sleep-stage detection.
 
 ## Architecture
 
@@ -190,7 +208,8 @@ mcp/
 │   │   ├── activity.py   # get_activity_summary tool
 │   │   ├── sleep.py      # get_sleep_summary tool
 │   │   ├── workouts.py   # get_workout_events tool
-│   │   └── timeseries.py # get_timeseries tool
+│   │   ├── timeseries.py # get_timeseries tool
+│   │   └── menstrual_cycles.py # get_menstrual_cycles tool
 │   └── services/
 │       └── api_client.py # HTTP client for backend API
 ├── config/

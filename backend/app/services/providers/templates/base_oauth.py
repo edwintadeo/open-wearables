@@ -1,23 +1,22 @@
 import hashlib
 import json
-import logging
 import secrets
 from abc import ABC, abstractmethod
 from base64 import b64encode, urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
-from fastapi import HTTPException
 from redis import Redis
-from starlette.status import HTTP_400_BAD_REQUEST, HTTP_500_INTERNAL_SERVER_ERROR
+from starlette.status import HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED, HTTP_429_TOO_MANY_REQUESTS
 
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
-from app.schemas.auth import AuthenticationMethod
+from app.schemas.auth import AuthenticationMethod, ConnectionStatus
 from app.schemas.model_crud.credentials import (
     OAuthState,
     OAuthTokenResponse,
@@ -25,10 +24,17 @@ from app.schemas.model_crud.credentials import (
     ProviderEndpoints,
 )
 from app.schemas.model_crud.user_management import UserConnectionCreate
-from app.services.outgoing_webhooks.events import on_connection_created
-from app.utils.structured_logging import log_structured
+from app.services.outgoing_webhooks.events import on_connection_created, on_connection_revoked
+from app.utils.exceptions import (
+    InvalidInputError,
+    ProviderError,
+    ReauthRequiredError,
+    provider_error_from_response,
+    provider_label,
+)
+from app.utils.structured_logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 
 class BaseOAuthTemplate(ABC):
@@ -66,6 +72,7 @@ class BaseOAuthTemplate(ABC):
 
     use_pkce: bool = False
     auth_method: AuthenticationMethod = AuthenticationMethod.BASIC_AUTH
+    use_token_scope_fallback: bool = True
 
     def get_authorization_url(self, user_id: UUID, redirect_uri: str | None = None) -> tuple[str, str]:
         """Generates the provider's authorization URL.
@@ -89,9 +96,7 @@ class BaseOAuthTemplate(ABC):
             state_data.update(pkce_data)
         self.redis_client.setex(redis_key, self.state_ttl, json.dumps(state_data))
 
-        log_structured(
-            logger,
-            "info",
+        logger.info(
             "OAuth authorization URL generated",
             provider=self.provider_name,
             task="get_authorization_url",
@@ -105,16 +110,14 @@ class BaseOAuthTemplate(ABC):
         oauth_state, code_verifier = self._validate_state(state)
 
         if oauth_state.provider != self.provider_name:
-            log_structured(
-                logger,
-                "error",
+            logger.error(
                 "Provider mismatch in OAuth state",
                 provider=self.provider_name,
                 task="handle_callback",
                 user_id=str(oauth_state.user_id),
                 state_provider=oauth_state.provider,
             )
-            raise HTTPException(status_code=HTTP_400_BAD_REQUEST, detail="Provider mismatch in state")
+            raise InvalidInputError("Provider mismatch in state")
 
         token_response = self._exchange_token(code, code_verifier)
 
@@ -122,9 +125,7 @@ class BaseOAuthTemplate(ABC):
 
         self._save_connection(db, oauth_state.user_id, token_response, user_info, oauth_state)
 
-        log_structured(
-            logger,
-            "info",
+        logger.info(
             "OAuth callback handled successfully",
             provider=self.provider_name,
             task="handle_callback",
@@ -133,8 +134,14 @@ class BaseOAuthTemplate(ABC):
 
         return oauth_state
 
-    def refresh_access_token(self, db: DbSession, user_id: UUID, refresh_token: str) -> OAuthTokenResponse:
-        """Refreshes the access token using the refresh token."""
+    def refresh_access_token(
+        self, db: DbSession, user_id: UUID, refresh_token: str, *, revoke_on_failure: bool = True
+    ) -> OAuthTokenResponse:
+        """Refreshes the access token using the refresh token.
+
+        Pass ``revoke_on_failure=False`` when the caller revokes the connection itself with a
+        more specific reason than ``refresh_failed``.
+        """
         data, headers = self._prepare_refresh_request(refresh_token)
 
         try:
@@ -157,9 +164,7 @@ class BaseOAuthTemplate(ABC):
                     token_response.expires_in,
                 )
 
-            log_structured(
-                logger,
-                "info",
+            logger.info(
                 "OAuth token refreshed successfully",
                 provider=self.provider_name,
                 task="refresh_access_token",
@@ -169,26 +174,52 @@ class BaseOAuthTemplate(ABC):
             return token_response
 
         except httpx.HTTPStatusError as e:
-            log_structured(
-                logger,
-                "error",
-                f"Failed to refresh OAuth token: {e.response.text}",
+            logger.error(
+                "Failed to refresh OAuth token",
                 provider=self.provider_name,
                 task="refresh_access_token",
                 user_id=str(user_id),
                 status_code=e.response.status_code,
+                response_body=e.response.text,
             )
-            raise HTTPException(status_code=HTTP_400_BAD_REQUEST, detail=f"Failed to refresh token: {e.response.text}")
-        except Exception as e:
-            log_structured(
-                logger,
-                "error",
-                f"OAuth token refresh failed: {e}",
+            # 400/401 = refresh token is dead so revoke + notify
+            if e.response.status_code in (HTTP_400_BAD_REQUEST, HTTP_401_UNAUTHORIZED):
+                if revoke_on_failure:
+                    self.revoke_connection(db, user_id, reason="refresh_failed")
+                raise ReauthRequiredError(self.provider_name, user_id, "Refresh token rejected") from e
+            raise provider_error_from_response(self.provider_name, e.response.status_code, e.response.text) from e
+        except (httpx.RequestError, ValueError) as e:
+            # no response, or one that isn't a token (ValueError covers bad JSON and validation)
+            logger.warning(
+                "OAuth token refresh failed",
                 provider=self.provider_name,
                 task="refresh_access_token",
                 user_id=str(user_id),
+                error=str(e),
             )
-            raise HTTPException(status_code=HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Token refresh failed: {str(e)}")
+            raise ProviderError(self.provider_name, f"{provider_label(self.provider_name)} token refresh failed") from e
+
+    def revoke_connection(self, db: DbSession, user_id: UUID, *, reason: str) -> None:
+        """Mark the connection revoked and emit a connection.revoked webhook."""
+        connection = self.connection_repo.get_by_user_and_provider(db, user_id, self.provider_name)
+        if not connection or connection.status == ConnectionStatus.REVOKED:
+            return
+        self.connection_repo.mark_as_revoked(db, connection)
+        logger.info(
+            "Connection revoked",
+            action="connection_revoked",
+            reason=reason,
+            provider=self.provider_name,
+            user_id=str(user_id),
+            connection_id=str(connection.id),
+        )
+        on_connection_revoked(
+            user_id=user_id,
+            provider=self.provider_name,
+            connection_id=connection.id,
+            reason=reason,
+            revoked_at=connection.updated_at.isoformat(),
+        )
 
     def _build_auth_url(self, state: str) -> tuple[str, dict[str, Any] | None]:
         """Builds the authorization URL.
@@ -214,8 +245,6 @@ class BaseOAuthTemplate(ABC):
         )
 
         if self.credentials.default_scope:
-            from urllib.parse import quote
-
             encoded_scope = quote(self.credentials.default_scope)
             auth_url += f"&scope={encoded_scope}"
 
@@ -230,13 +259,26 @@ class BaseOAuthTemplate(ABC):
 
         return code_verifier, code_challenge
 
+    def peek_state(self, state: str) -> OAuthState | None:
+        """The stored state without consuming it, to know where to send the user if the flow fails."""
+        state_data = self.redis_client.get(f"oauth_state:{state}")
+        if not state_data:
+            return None
+        state_dict = json.loads(state_data.decode("utf-8") if isinstance(state_data, bytes) else str(state_data))
+        state_dict.pop("code_verifier", None)
+        return OAuthState.model_validate(state_dict)
+
+    def discard_state(self, state: str) -> None:
+        """Drop a state the provider ended with an error; it can never complete."""
+        self.redis_client.delete(f"oauth_state:{state}")
+
     def _validate_state(self, state: str) -> tuple[OAuthState, str | None]:
         """Validates and consumes the OAuth state from Redis."""
         redis_key = f"oauth_state:{state}"
         state_data = self.redis_client.get(redis_key)
 
         if not state_data:
-            raise HTTPException(status_code=HTTP_400_BAD_REQUEST, detail="Invalid or expired state parameter")
+            raise InvalidInputError("Invalid or expired state parameter")
 
         # Delete state immediately (one-time use)
         self.redis_client.delete(redis_key)
@@ -264,27 +306,27 @@ class BaseOAuthTemplate(ABC):
             response.raise_for_status()
             return OAuthTokenResponse.model_validate(response.json())
         except httpx.HTTPStatusError as e:
-            log_structured(
-                logger,
-                "error",
-                f"Failed to exchange authorization code: {e.response.text}",
+            logger.error(
+                "Failed to exchange authorization code",
                 provider=self.provider_name,
                 task="exchange_token",
                 status_code=e.response.status_code,
+                response_body=e.response.text,
             )
-            raise HTTPException(
-                status_code=HTTP_400_BAD_REQUEST,
-                detail=f"Failed to exchange authorization code: {e.response.text}",
-            )
-        except Exception as e:
-            log_structured(
-                logger,
-                "error",
-                f"Token exchange failed: {e}",
+            # a 4xx rejects the code the callback brought; a 5xx or throttle is the provider's
+            if e.response.is_server_error or e.response.status_code == HTTP_429_TOO_MANY_REQUESTS:
+                raise provider_error_from_response(self.provider_name, e.response.status_code, e.response.text) from e
+            raise InvalidInputError("Failed to exchange authorization code") from e
+        except (httpx.RequestError, ValueError) as e:
+            logger.error(
+                "Token exchange failed",
                 provider=self.provider_name,
                 task="exchange_token",
+                error=str(e),
             )
-            raise HTTPException(status_code=HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Token exchange failed: {str(e)}")
+            raise ProviderError(
+                self.provider_name, f"{provider_label(self.provider_name)} token exchange failed"
+            ) from e
 
     def _prepare_token_request(self, code: str, code_verifier: str | None) -> tuple[dict, dict]:
         """Prepares the token exchange request. Default implementation uses Basic Auth."""
@@ -333,15 +375,22 @@ class BaseOAuthTemplate(ABC):
             "Content-Type": "application/x-www-form-urlencoded",
         }
 
-    def deregister_user(self, access_token: str) -> None:
+    def deregister_user(self, access_token: str, provider_user_id: str | None = None) -> None:
         """Notify provider that user is disconnecting. Override in subclasses that support deregistration."""
-        log_structured(
-            logger,
-            "warning",
+        logger.warning(
             "Deregistering not supported",
             provider=self.provider_name,
             action="deregister_user",
         )
+
+    def _is_valid_stored_scope(self, scope: str) -> bool:
+        """Return whether a previously stored connection scope is valid for this provider.
+
+        Providers whose stored ``scope`` uses a different vocabulary from OAuth token
+        scopes (e.g. Garmin API permissions) override this so reconnecting when the
+        permissions fetch fails clears stale OAuth token scopes instead of keeping them.
+        """
+        return True
 
     def _get_provider_user_info(self, token_response: OAuthTokenResponse, user_id: str) -> dict[str, str | None]:
         """Extracts provider user info. Default implementation returns None."""
@@ -359,7 +408,7 @@ class BaseOAuthTemplate(ABC):
         provider_user_id = user_info.get("user_id")
         provider_username = user_info.get("username")
 
-        scope = user_info.get("scope")
+        scope = user_info.get("scope") or (token_response.scope if self.use_token_scope_fallback else None)
 
         token_expires_at = datetime.now(timezone.utc) + timedelta(seconds=token_response.expires_in)
 
@@ -370,6 +419,12 @@ class BaseOAuthTemplate(ABC):
         )
 
         if existing_connection:
+            was_inactive = existing_connection.status != ConnectionStatus.ACTIVE
+            clear_scope = (
+                scope is None
+                and existing_connection.scope is not None
+                and not self._is_valid_stored_scope(existing_connection.scope)
+            )
             # Update tokens, user info, and scope
             self.connection_repo.update_connection_info(
                 db,
@@ -380,7 +435,15 @@ class BaseOAuthTemplate(ABC):
                 provider_user_id=provider_user_id,
                 provider_username=provider_username,
                 scope=scope,
+                clear_scope=clear_scope,
             )
+            if was_inactive:
+                on_connection_created(
+                    user_id=user_id,
+                    provider=self.provider_name,
+                    connection_id=existing_connection.id,
+                    connected_at=datetime.now(timezone.utc).isoformat(),
+                )
         else:
             connection_create = UserConnectionCreate(
                 user_id=user_id,
@@ -396,6 +459,6 @@ class BaseOAuthTemplate(ABC):
             on_connection_created(
                 user_id=user_id,
                 provider=self.provider_name,
-                connection_id=new_connection.id,  # ty:ignore[unresolved-attribute]
-                connected_at=new_connection.created_at.isoformat(),  # ty:ignore[unresolved-attribute]
+                connection_id=new_connection.id,  # ty:ignore[missing-union-attribute]
+                connected_at=new_connection.created_at.isoformat(),  # ty:ignore[missing-union-attribute]
             )
