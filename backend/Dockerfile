@@ -20,7 +20,7 @@ FROM python:3.14-slim AS builder
 
     # Copy source and install the project itself (fast, deps already cached)
     COPY . .
-    RUN uv sync --locked --no-dev --extra otel --no-editable
+    RUN uv sync --locked --no-dev --extra otel --no-editable --compile-bytecode
 
 FROM python:3.14-slim AS runtime
 
@@ -61,4 +61,7 @@ FROM runtime AS development
     USER 10001:10001
 
 FROM runtime AS production
+    # Startup runs many short Python processes. Cache imports once, as the
+    # image owner, instead of recompiling dependencies in each process.
+    RUN python -m compileall -q -j 2 /root_project/app
     USER 10001:10001

@@ -19,6 +19,7 @@ docker run --rm "${opts[@]}" "$image" bash -euc '
   done
   uv run alembic heads
   uv run python -c "from app.main import api"
+  python -c "import app.main, celery, os; from pathlib import Path; assert all(Path(m.__cached__).is_file() and not os.access(m.__cached__, os.W_OK) for m in (app.main, celery))"
 '
 for role in worker beat; do
   script="scripts/start/cloud-run-$role.sh"
