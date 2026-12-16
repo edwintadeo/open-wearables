@@ -49,8 +49,16 @@ from latest-ready, the checks require the exact unserved revision to be retired,
 inactive, owned by this service and pinned to the live digest. A pending
 generation, split, tag, configuration drift or unverified revision stops release.
 To build ahead of the pause, use submit_tracked from the approved clean commit.
-Pass OW_BUILD_ID **only** to its API or portal invocation. The build must have
+Pass OW_BUILD_ID to the corresponding invocation. The build must have
 succeeded for that component's commit tag and match the registry digest.
+For a deployment-only follow-up, OW_BUILD_SHA can name the earlier built
+ancestor only when the component and build configuration are identical.
+The API and both background services must be in manual scaling at zero
+before updating. A pinned service can keep reporting the previous ready name:
+the paused route checks latest-created, service UID, nonce, container spec,
+image digest and inactive/retired conditions. Routing can start migrations
+even at zero. Verify the pinned revision before restoring automatic scaling,
+worker first for the backfill. Keep beat and external refresh off until safe.
 All application processes keep third-party usage telemetry off.
 
 Use the exact reviewed commit of each stage. Set `OW_APPROVED_SHA` to its full SHA

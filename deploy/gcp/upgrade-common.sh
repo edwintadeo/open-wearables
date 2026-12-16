@@ -2,6 +2,7 @@
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
+source deploy/gcp/paused-revision.sh
 project=app-seguimiento-nutricion
 region=europe-west1
 flags=(--project="$project" --region="$region" --quiet)
@@ -114,6 +115,19 @@ submit_tracked() (
   git archive "HEAD:$component" | tar -xf - -C "$archive"
   gcloud builds submit "$archive" --project="$project" "$@"
 )
+# A deployment-only follow-up need not rebuild unchanged component trees.
+component_tag() {
+  local component=$1 head ref
+  head=$(git rev-parse HEAD) || fail "cannot resolve HEAD"
+  ref=${OW_BUILD_SHA:-$head}
+  if [[ $ref != "$head" ]]; then
+    [[ -n ${OW_BUILD_ID:-} && $ref =~ ^[0-9a-f]{40}$ ]] &&
+      git merge-base --is-ancestor "$ref" "$head" &&
+      git diff --quiet "$ref" "$head" -- "$component" deploy/gcp/cloudbuild-frontend.yaml ||
+        fail "build source differs from approved commit"
+  fi
+  echo "$ref"
+}
 # Build before the outage when possible. Reject retagged or unrelated builds.
 release_image() {
   local component=$1 image=$2 build=${OW_BUILD_ID:-} digest built
@@ -159,6 +173,10 @@ check_backup() {
 update_image() {
   local name=$1 image=$2 ready state
   shift 2
+  if [[ $name != "$frontend" ]]; then
+    update_paused_image "$name" "$image" "$@"
+    return
+  fi
   ready=$(gcloud run services update "$name" "${flags[@]}" --image="$image" "$@" \
     --format='value(status.latestReadyRevisionName)')
   [[ "$ready" == "$name"-* ]] || fail "missing revision for $name"
