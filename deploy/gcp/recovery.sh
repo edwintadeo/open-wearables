@@ -40,7 +40,9 @@ case $1 in
     shasum -a 256 -c SHA256SUMS
     [[ $(sql postgres "SELECT count(*) FROM pg_database WHERE datname IN ('open_wearables','medical_companion')") == 0 ]] ||
       die "never rehearse on an instance containing either production database"
-    db=ow_restore_$(date -u +%Y%m%d%H%M%S)
+    # Two rehearsals can finish within the same second on a small database.
+    # Never reuse, overwrite or drop an existing restore.
+    db=ow_restore_$(date -u +%Y%m%d%H%M%S)_$$_$RANDOM
     createdb -w --template=template0 "$db"
     gpg --decrypt open_wearables.dump.gpg |
       pg_restore -w --exit-on-error --single-transaction --no-owner --no-acl --dbname="$db"
