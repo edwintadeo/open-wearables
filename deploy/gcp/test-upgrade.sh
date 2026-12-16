@@ -8,6 +8,20 @@ service=open-wearables-api
 image="example@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 gcloud() {
   case "$1 $2 $3" in
+    "builds describe "*)
+      jq -nc --arg tag "$mock_tag" --arg digest "$mock_digest" --arg status "$mock_status" \
+        '{status:$status,images:[$tag],results:{images:[{name:$tag,digest:$digest}]}}'
+      ;;
+    "artifacts docker images")
+      echo "${mock_registry}"
+      ;;
+    "run revisions describe")
+      case "$4" in
+        "$service-live") echo "$live_json" ;;
+        "$service-old") echo "$retired_json" ;;
+        *) return 1 ;;
+      esac
+      ;;
     "run services update")
       [[ $4 == "$service" && $5 == "--project=$project" && $8 == "--image=$image" ]] || return 1
       echo "$service-ok"
@@ -33,6 +47,61 @@ gcloud() {
       ;;
   esac
 }
+# Reproduce a service after scaling down/up: ConfigurationsReady may no longer
+# have a reason. Require matching evidence on the retired revision in both cases.
+fixture=$(jq -nc --arg name "$service" --arg image "$image" '
+  {metadata:{name:$name,generation:4},status:{observedGeneration:4,
+    conditions:[["Ready","ConfigurationsReady","RoutesReady"][] | {type:.,status:"True"}],
+    latestCreatedRevisionName:($name+"-old"), latestReadyRevisionName:($name+"-live"),
+    traffic:[{revisionName:($name+"-live"),percent:100}]},
+    spec:{template:{spec:{containers:[{image:$image,command:["app"],ports:[{containerPort:8000}]}]}}}}')
+live_json=$(jq -c '{metadata:{name:.status.latestReadyRevisionName,annotations:{
+    "autoscaling.knative.dev/minScale":"1","run.googleapis.com/cpu-throttling":"false"}},
+    spec:.spec.template.spec,status:{imageDigest:.spec.template.spec.containers[0].image}}' <<<"$fixture")
+retired_json=$(jq -c '{metadata:{name:.status.latestCreatedRevisionName,labels:{"serving.knative.dev/service":.metadata.name}},
+    status:{imageDigest:.spec.template.spec.containers[0].image,conditions:[
+      {type:"Active",status:"False",reason:"Retired"},{type:"Ready",status:"True",reason:"Retired"}]}}' <<<"$fixture")
+verify_service "$service" "$fixture" app 8000
+verify_service "$service" "$(jq '.status.latestCreatedRevisionName=.status.latestReadyRevisionName' <<<"$fixture")" app 8000
+fixture=$(jq '.status.conditions[1].reason="Retired"' <<<"$fixture")
+verify_service "$service" "$fixture" app 8000
+reject_drift() (
+  local field=$1 filter=$2 result
+  result=$(jq -c "$filter" <<<"${!field}")
+  printf -v "$field" '%s' "$result"
+  set +e
+  (
+    set -e
+    verify_service "$service" "$fixture" app 8000
+  ) 2>/dev/null
+  [[ $? != 0 ]] || fail "accepted drift: $field $filter"
+)
+for change in '.status.conditions[0].status="True"' '.status.conditions[0].reason="Idle"' \
+  '.status.conditions[1].status="Unknown"' '.status.conditions=[]' '.metadata.labels={}' \
+  '.metadata.name="other"' '.status.imageDigest="other"' '.status.conditions+=.status.conditions'; do
+  reject_drift retired_json "$change"
+done
+for change in '.status.observedGeneration=3' '.status.conditions[1].status="Unknown"' \
+  '.status.traffic[0].tag="preview"' '.status.traffic[0].percent=99' \
+  '.status.latestCreatedRevisionName="open-wearables-api-new"' '.spec.template.spec.containers[0].image="other"'; do
+  reject_drift fixture "$change"
+done
+reject_drift live_json '.spec.containers[0].env=[{name:"CHANGED"}]'
+echo "Revision identity, retirement and drift checks passed."
+OW_BUILD_ID=12345678-1234-1234-1234-123456789abc
+mock_tag=example:commit
+mock_digest=${image#*@}
+mock_registry=$mock_digest
+mock_status=SUCCESS
+[[ $(release_image backend "$mock_tag") == "$image" ]]
+if (release_image backend example:other) 2>/dev/null; then exit 1; fi
+mock_status=WORKING
+if (release_image backend "$mock_tag") 2>/dev/null; then exit 1; fi
+mock_status=SUCCESS
+mock_registry="sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee"
+if (release_image backend "$mock_tag") 2>/dev/null; then exit 1; fi
+unset OW_BUILD_ID
+echo "Prebuilt image checks passed."
 mode=latest
 update_image "$service" "$image"
 test ! -e "$test_dir/routed"
