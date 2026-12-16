@@ -62,7 +62,7 @@ worker first for the backfill. Keep beat and external refresh off until safe.
 All application processes keep third-party usage telemetry off.
 
 Use the exact reviewed commit of each stage. Set `OW_APPROVED_SHA` to its full SHA
-and `OW_MAINTENANCE` to `stage-1`, `stage-2` or `stage-3` only for the approved window.
+and `OW_MAINTENANCE` to the corresponding `stage-N` only for the approved window.
 Run `bash deploy/gcp/deploy-cloud-run-api.sh --apply`, then
 `bash deploy/gcp/deploy-cloud-run-workers.sh --apply`. The latter pins worker and
 beat to the API digest. Verify routing, a single scheduler, execution of background
@@ -86,6 +86,15 @@ jobs, provider callbacks and error logs. Traffic changes alone do not stop worke
   and background services only. Confirm `84d602a53cfe` and the new
   `activity_sync_state` table before resuming the worker and beat. Verify
   activity by date and source, then repeat the pull to check idempotence.
+- **Stage 4**: runtime identity only; require `84d602a53cfe` before and after.
+  Use the default production Docker target, never Compose's development target.
+  Verify the image with `bash deploy/gcp/test-runtime.sh IMAGE` on a Docker host.
+  Keep the backup/restore gates: the API still executes startup migrations.
+  Deploy the API, worker and beat from the same digest, leaving the portal alone.
+  Check for UID/GID 10001 in each service's startup logs, no permission errors,
+  one active scheduler and a repeated Withings pull without duplicate totals.
+  Beat writes its local schedule under `/home/ow`; no write access to application
+  or dependency directories, new IAM grants or persistent volumes are needed.
 
 ## Recovery
 

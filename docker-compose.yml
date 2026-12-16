@@ -21,6 +21,7 @@ services:
     build:
         context: ./backend
         dockerfile: Dockerfile
+        target: development
     container_name: backend__open-wearables
     image: open-wearables-platform:latest
     pull_policy: never
