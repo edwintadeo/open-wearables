@@ -19,6 +19,14 @@ docker run --rm "${opts[@]}" "$image" bash -euc '
   done
   uv run alembic heads
   uv run python -c "from app.main import api"
+  python -c "
+import os
+from importlib.util import cache_from_source, find_spec
+from pathlib import Path
+for module in (\"app.main\", \"celery\"):
+    cache = Path(cache_from_source(find_spec(module).origin))
+    assert cache.is_file() and not os.access(cache, os.W_OK), cache
+"
 '
 for role in worker beat; do
   script="scripts/start/cloud-run-$role.sh"
