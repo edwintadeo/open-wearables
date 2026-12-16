@@ -22,7 +22,7 @@ FROM python:3.14-slim AS builder
     COPY . .
     RUN uv sync --locked --no-dev --extra otel --no-editable
 
-FROM python:3.14-slim
+FROM python:3.14-slim AS runtime
 
     RUN apt-get update && \
     apt-get install -y --no-install-recommends libpq5 && \
@@ -40,6 +40,13 @@ FROM python:3.14-slim
     ENV UV_PROJECT_ENVIRONMENT=/opt/venv
     ENV UV_NO_SYNC=true
 
+    # Keep the application and virtualenv owned by root in the deployed image.
+    RUN groupadd --gid 10001 ow && \
+        useradd --uid 10001 --gid ow --create-home --shell /usr/sbin/nologin ow && \
+        chmod 0700 /home/ow && \
+        install -d -m 0555 /opt/ow-health
+    ENV HOME=/home/ow PYTHONDONTWRITEBYTECODE=1
+
     # Commit SHA for Sentry release tracking. Optional: defaults to empty when
     # not passed (e.g. local builds), in which case the app falls back to the
     # plain package version.
@@ -47,3 +54,11 @@ FROM python:3.14-slim
     ENV GIT_SHA=$GIT_SHA
 
     EXPOSE 8000
+
+# Compose watch and editable extension installs need writable project files.
+FROM runtime AS development
+    RUN chown -R ow:ow /root_project /opt/venv
+    USER 10001:10001
+
+FROM runtime AS production
+    USER 10001:10001

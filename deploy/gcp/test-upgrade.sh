@@ -126,11 +126,12 @@ OW_BACKUP_ID=1
 PGHOST=mock
 PGUSER=mock
 psql() { echo "$schema"; }
-[[ $stage == 3 ]]
-for stage in 1 2 3; do
+[[ $stage == 4 ]]
+for stage in 1 2 3 4; do
   schema=6b11080054a0
   if [[ $stage == 2 ]]; then schema=e9413ac05e3b; fi
   if [[ $stage == 3 ]]; then schema=56739737c41a; fi
+  if [[ $stage == 4 ]]; then schema=84d602a53cfe; fi
   (
     cd "$test_dir"
     echo "$schema|1|1|2" >before

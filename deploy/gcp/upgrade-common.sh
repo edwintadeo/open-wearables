@@ -15,6 +15,9 @@ fi
 if [[ -f backend/migrations/versions/2026_12_16_1900-84d602a53cfe_activity_sync_state.py ]]; then
   stage=3
 fi
+if [[ -f backend/scripts/start/cloud-run-runtime.sh ]]; then
+  stage=4
+fi
 fail() {
   echo "STOP: $*" >&2; exit 1
 }
@@ -166,6 +169,7 @@ check_backup() {
       1) expected=6b11080054a0 ;;
       2) expected=e9413ac05e3b ;;
       3) expected=56739737c41a ;;
+      4) expected=84d602a53cfe ;;
       *) fail "unknown migration stage" ;;
     esac
     [[ $(cut -d'|' -f1 before) == "$expected" ]] || fail "snapshot does not match the starting schema"

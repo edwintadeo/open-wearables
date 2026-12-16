@@ -1,6 +1,11 @@
 #!/bin/bash
 set -e -x
 
+if [[ -n ${K_SERVICE:-} ]]; then
+    [[ $UID == 10001 && $EUID == 10001 && $(id -G) == 10001 ]]
+    echo "Cloud Run api uid=$EUID gid=$(id -g)"
+fi
+
 scripts/start/install_extensions.sh
 
 # Ensure svix database exists (idempotent)

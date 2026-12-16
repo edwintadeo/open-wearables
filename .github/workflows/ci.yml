@@ -58,6 +58,17 @@ jobs:
         working-directory: backend
         run: uv sync
 
+  backend-runtime:
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ow-runtime-test backend
+      - run: bash deploy/gcp/test-runtime.sh ow-runtime-test
+      - run: bash deploy/gcp/test-upgrade.sh
+
   backend-code-quality:
     needs: changes
     if: ${{ needs.changes.outputs.backend == 'true' }}

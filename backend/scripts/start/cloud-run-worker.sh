@@ -1,8 +1,5 @@
 #!/bin/bash
-set -e -x
+set -euo pipefail
+source scripts/start/cloud-run-runtime.sh worker
 
-python -m http.server "${PORT:-8080}" --bind 0.0.0.0 --directory /tmp &
-HEALTH_PID=$!
-trap 'kill "${HEALTH_PID}" 2>/dev/null || true' EXIT
-
-exec uv run celery -A app.main:celery_app worker --loglevel=info --pool=threads -Q default,sdk_sync,garmin_sync,webhook_sync
+exec celery -A app.main:celery_app worker --loglevel=info --pool=threads -Q default,sdk_sync,garmin_sync,webhook_sync
