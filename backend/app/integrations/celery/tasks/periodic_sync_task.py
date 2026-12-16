@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from celery import shared_task
 
 from app.constants.celery_tasks import CeleryTask
@@ -6,6 +8,7 @@ from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.responses.upload import SyncAllUsersResult
 from app.services.provider_settings_service import provider_settings_service
+from app.services.providers.withings.activity_sync import check_silence
 from app.utils.structured_logging import get_logger
 
 logger = get_logger(__name__)
@@ -30,6 +33,12 @@ def sync_all_users(
     with SessionLocal() as db:
         eligible_providers = provider_settings_service.get_pull_eligible_providers(db)
         active_user_ids = UserConnectionRepository().get_all_active_users(db, eligible_providers)
+        if "withings" in eligible_providers:
+            try:
+                check_silence(db, datetime.now(timezone.utc))
+            except Exception as exc:
+                # The health check cannot hold up the very pulls it is monitoring.
+                logger.error("Activity heartbeat check failed", exc_info=exc, action="activity_integrity")
 
     logger.info(
         "Found users with a pull-mode connection",

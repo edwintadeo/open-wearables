@@ -17,7 +17,7 @@ from app.constants.series_types.withings import SLEEP_STATE_STAGE_MAP
 from app.constants.withings_requests import ACTIVITY, INTRADAY_ACTIVITY, MEASURES, SLEEP_SERIES, SLEEP_SUMMARY
 from app.database import DbSession
 from app.models import EventRecord
-from app.repositories import EventRecordRepository, UserConnectionRepository
+from app.repositories import EventRecordRepository, UserConnectionRepository, activity_sync_repository
 from app.schemas.enums import EventCategory, SeriesType, daily_total_flag
 from app.schemas.model_crud.activities import (
     CalendarPeriod,
@@ -34,10 +34,12 @@ from app.schemas.providers.withings import (
     WithingsSleepSummary,
 )
 from app.schemas.providers.withings.imports import WithingsSleepSeriesEntry
+from app.schemas.sync_status import SyncScope
 from app.services.event_record_service import event_record_service
 from app.services.providers.sync_247_result import Sync247Result
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
+from app.services.providers.withings import activity_sync
 from app.services.providers.withings.coverage import (
     ACTIVITY_FIELD_MAP,
     INTRADAY_ACTIVITY_FIELD_MAP,
@@ -54,6 +56,7 @@ from app.services.providers.withings.handlers.rpc_client import (
 )
 from app.services.providers.withings.handlers.timezone import local_day_start, zone_offset_at
 from app.services.timeseries_service import timeseries_service
+from app.utils.context import sync_run_var
 from app.utils.structured_logging import get_logger, is_expected_error
 
 logger = get_logger(__name__)
@@ -315,6 +318,9 @@ class Withings247Data(Base247DataTemplate):
 
     def _fetch_activity_rows(self, db: DbSession, user_id: UUID, start: datetime, end: datetime) -> list[dict]:
         start_ymd, end_ymd = self._ymd_window(start, end)
+        return self._activity_pages(db, user_id, {"startdateymd": start_ymd, "enddateymd": end_ymd})
+
+    def _activity_pages(self, db: DbSession, user_id: UUID, bounds: dict[str, Any]) -> list[dict]:
         return paginate(
             db=db,
             user_id=user_id,
@@ -323,12 +329,44 @@ class Withings247Data(Base247DataTemplate):
             service_path=ACTIVITY.service_path,
             action=ACTIVITY.action,
             params={
-                "startdateymd": start_ymd,
-                "enddateymd": end_ymd,
+                **bounds,
                 "data_fields": ",".join(ACTIVITY.data_fields),
             },
             list_key=ACTIVITY.list_key,
         ).rows
+
+    def _live_activity(self, db: DbSession, user_id: UUID, end: datetime) -> int:
+        state = activity_sync_repository.checkpoint(db, user_id, self.provider_name)
+        now = end.astimezone(timezone.utc)
+        today = now.date()
+        window = activity_sync.audit_window(state, today)
+        # Replay the boundary second for ties. Never acknowledge a page that failed validation.
+        since = state.modified or int((now - _DEFAULT_SYNC_WINDOW).timestamp())
+        changes = self._activity_pages(db, user_id, {"lastupdate": max(0, since - 1)})
+        batches = [changes]
+        if window:
+            batches.append(
+                self._activity_pages(
+                    db,
+                    user_id,
+                    {
+                        "startdateymd": (today - timedelta(days=window)).isoformat(),
+                        "enddateymd": (today - timedelta(days=1)).isoformat(),
+                    },
+                )
+            )
+        rows = activity_sync.merge_days(batches, now)
+        # A concurrent change can land between the incremental and calendar calls. Only
+        # the incremental stream can acknowledge a modification across *all* dates.
+        modified = max(
+            (row["modified"] for row in changes if row.get("brand") not in (18, "18")),
+            default=0,
+        )
+        cursor = max(state.modified or 0, modified) or None
+        samples = self.normalize_activity(rows, user_id, state.connection_id)
+        if sum(sample.series_type.value in activity_sync.CORE for sample in samples) != 3 * len(rows):
+            raise WithingsAPIError(None, "incomplete_daily_activity")
+        return activity_sync.persist(db, user_id, state, now, window, cursor, samples)
 
     def save_activity(
         self,
@@ -345,9 +383,10 @@ class Withings247Data(Base247DataTemplate):
         samples = self.normalize_activity(rows, user_id, user_connection_id)
         if not samples:
             return 0
-        counts = timeseries_service.bulk_create_samples(db, samples)
+        timeseries_service.bulk_create_samples(db, samples)
         db.commit()
-        return counts
+        # The series writer counts instants only; these live in series_aggregate.
+        return len(samples)
 
     # ---------------------- Intraday activity (getintradayactivity) ----------------------
 
@@ -828,7 +867,7 @@ class Withings247Data(Base247DataTemplate):
         activity_rows: list[dict] | None = None
 
         def fetch_activity_rows() -> list[dict]:
-            # Daily and intraday activity both start from getactivity; fetch it once per sync.
+            # Only explicit imports share their calendar request with intraday data.
             nonlocal activity_rows
             if activity_rows is None:
                 activity_rows = self._fetch_activity_rows(db, user_id, start_time, end_time)
@@ -838,15 +877,23 @@ class Withings247Data(Base247DataTemplate):
         with run.step("measures", capture=True) as step:
             step.record(self.save_measures(db, user_id, start_time, end_time))
 
+        context = sync_run_var.get()
+        live_pull = context is not None and context.scope == SyncScope.LIVE and context.unbounded_live_pull
         with run.step("activity", capture=True) as step:
-            step.record(self.save_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
+            if live_pull:
+                step.record(self._live_activity(db, user_id, end_time))
+            else:
+                step.record(self.save_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
 
         with run.step("sleep", capture=True) as step:
             step.record(self.save_sleep(db, user_id, start_time, end_time))
 
         # Last: one request per active day, so a throttle it triggers cannot starve the others.
-        with run.step("intraday_activity", capture=True) as step:
-            step.record(self.save_intraday_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
+        if live_pull and run.result.outcomes["activity"].error_codes:
+            run.result.skip("intraday_activity")
+        else:
+            with run.step("intraday_activity", capture=True) as step:
+                step.record(self.save_intraday_activity(db, user_id, start_time, end_time, fetch_activity_rows()))
 
         run.log_summary()
         return run.result

@@ -2,13 +2,13 @@ from datetime import datetime, timedelta, timezone
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import CursorResult, and_, func, or_, select, tuple_, update
+from sqlalchemy import CursorResult, and_, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Query
 from sqlalchemy.orm.exc import MultipleResultsFound
 
 from app.database import DbSession
-from app.models import UserConnection
+from app.models import ActivitySyncState, UserConnection
 from app.repositories.repositories import CrudRepository
 from app.schemas.auth import ConnectionStatus
 from app.schemas.enums import SdkConnectionOutcome
@@ -364,6 +364,10 @@ class UserConnectionRepository(CrudRepository[UserConnection, UserConnectionCrea
         clear_scope: bool = False,
     ) -> UserConnection:
         """Update connection with new tokens and user info."""
+        if connection.provider == "withings":
+            # A fresh OAuth grant starts a new stream. Ordinary token refresh uses update_tokens.
+            db_session.execute(select(UserConnection.id).where(UserConnection.id == connection.id).with_for_update())
+            db_session.execute(delete(ActivitySyncState).where(ActivitySyncState.connection_id == connection.id))
         connection.access_token = access_token
         if refresh_token:
             connection.refresh_token = refresh_token
