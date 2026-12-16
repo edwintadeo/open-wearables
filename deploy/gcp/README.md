@@ -44,6 +44,15 @@ the mobile redirect list is merged with the existing list. No automatic provider
 
 ## Release order (requires separate production authorization)
 
+Scaling may clear the service's retirement reason. When latest-created differs
+from latest-ready, the checks require the exact unserved revision to be retired,
+inactive, owned by this service and pinned to the live digest. A pending
+generation, split, tag, configuration drift or unverified revision stops release.
+To build ahead of the pause, use submit_tracked from the approved clean commit.
+Pass OW_BUILD_ID **only** to its API or portal invocation. The build must have
+succeeded for that component's commit tag and match the registry digest.
+All application processes keep third-party usage telemetry off.
+
 Use the exact reviewed commit of each stage. Set `OW_APPROVED_SHA` to its full SHA
 and `OW_MAINTENANCE` to `stage-1` or `stage-2` only for the approved window.
 Run `bash deploy/gcp/deploy-cloud-run-api.sh --apply`, then

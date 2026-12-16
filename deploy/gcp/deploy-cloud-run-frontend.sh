@@ -6,11 +6,8 @@ approve "$@"
 
 [[ $stage == 2 ]] || fail "do not replace the portal during stage 1"
 image="$region-docker.pkg.dev/$project/open-wearables/$frontend:$(git rev-parse HEAD)"
-submit_tracked frontend \
-  --config=deploy/gcp/cloudbuild-frontend.yaml --substitutions="_IMAGE=$image"
-digest=$(gcloud artifacts docker images describe "$image" --project="$project" \
-  --format='value(image_summary.digest)')
-[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "build digest not found"
+image=$(release_image frontend "$image" \
+  --config=deploy/gcp/cloudbuild-frontend.yaml --substitutions="_IMAGE=$image")
 preflight
-update_image "$frontend" "${image%:*}@$digest"
+update_image "$frontend" "$image"
 preflight

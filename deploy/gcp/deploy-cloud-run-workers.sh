@@ -13,6 +13,6 @@ digest=$(gcloud artifacts docker images describe "$tag" --project="$project" \
 [[ "$image" == "${tag%:*}@$digest" ]] || fail "API is not running this commit"
 for role in worker beat; do
   update_image "open-wearables-$role" "$image" --min-instances=1 --no-cpu-throttling \
-    --remove-env-vars=SVIX_ENABLED --update-env-vars=OUTGOING_WEBHOOKS_ENABLED=false
+    --remove-env-vars=SVIX_ENABLED --update-env-vars=OUTGOING_WEBHOOKS_ENABLED=false,TELEMETRY_ENABLED=false
 done
 preflight

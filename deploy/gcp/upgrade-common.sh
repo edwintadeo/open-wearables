@@ -22,11 +22,14 @@ public_access() {
 revision() { jq -er '.status.latestReadyRevisionName'; }
 verify_service() {
   local name=$1 state=$2 command=$3 port=$4
-  jq -e --arg command "$command" --argjson port "$port" '
-    (.status.latestReadyRevisionName != null) and
+  jq -e --arg name "$name" --arg command "$command" --argjson port "$port" '
+    . as $svc | .metadata.name == $name and .metadata.generation != null and
+    .metadata.generation == .status.observedGeneration and
+    all(["Ready","ConfigurationsReady","RoutesReady"][]; . as $type |
+      $svc.status.conditions | map(select(.type==$type)) | map(.status) == ["True"]) and
+    (.status.latestReadyRevisionName | startswith($name+"-")) and
+    (.status.latestCreatedRevisionName | startswith($name+"-")) and
     (.metadata.annotations["run.googleapis.com/invoker-iam-disabled"] != "true") and
-    (.status.latestCreatedRevisionName == .status.latestReadyRevisionName or
-     any(.status.conditions[]; .type=="ConfigurationsReady" and .reason=="Retired" and .status=="True")) and
     (.status.traffic | length == 1) and .status.traffic[0].percent == 100 and
     .status.traffic[0].revisionName == .status.latestReadyRevisionName and
     .status.traffic[0].tag == null and
@@ -35,8 +38,25 @@ verify_service() {
       (.command // []) == (if $command=="" then [] else [$command] end) and
       .ports[0].containerPort == $port)
   ' <<<"$state" >/dev/null || fail "unexpected revision, traffic, port or command: $name"
-  local live
+  local live latest retired
   live=$(gcloud run revisions describe "$(revision <<<"$state")" "${flags[@]}" --format=json)
+  latest=$(jq -er '.status.latestCreatedRevisionName' <<<"$state")
+  if [[ $latest != "$(revision <<<"$state")" ]]; then
+    # Scaling may clear the service-level Retired reason. Never infer retirement
+    # from missing traffic: verify the exact revision and its immutable image.
+    retired=$(gcloud run revisions describe "$latest" "${flags[@]}" --format=json) ||
+      fail "cannot inspect latest revision: $name"
+    printf '%s\n%s\n%s\n' "$state" "$live" "$retired" | jq -es --arg name "$name" '
+      . as [$svc,$live,$retired] |
+      ($live.status.imageDigest | test("@sha256:[0-9a-f]{64}$")) and
+      $retired.metadata.name == $svc.status.latestCreatedRevisionName and
+      $retired.metadata.labels["serving.knative.dev/service"] == $name and
+      $retired.status.imageDigest == $live.status.imageDigest and
+      $svc.spec.template.spec.containers[0].image == $live.status.imageDigest and
+      ([$retired.status.conditions[] | select(.type=="Active") | [.status,.reason]] == [["False","Retired"]]) and
+      ([$retired.status.conditions[] | select(.type=="Ready") | [.status,.reason]] == [["True","Retired"]])
+    ' >/dev/null || fail "unverified or concurrent revision: $name"
+  fi
   # A retired, unserved template can have different CPU and minimum instances.
   # Fail on other configuration drift instead of copying the retired revision.
   printf '%s\n%s\n' "$state" "$live" | jq -es --arg name "$name" '
@@ -72,7 +92,7 @@ preflight() {
   [[ $(public_access "$api") == true && $(public_access "$frontend") == true ]] || fail "public callback/portal policy changed"
   for role in worker beat; do
     state=$(describe "open-wearables-$role")
-    verify_service "$role" "$state" "scripts/start/cloud-run-$role.sh" 8080
+    verify_service "open-wearables-$role" "$state" "scripts/start/cloud-run-$role.sh" 8080
     [[ $(public_access "open-wearables-$role") == false ]] || fail "background service unexpectedly public"
   done
   echo "Stage $stage: current routing, OAuth, CORS and access policy verified."
@@ -94,6 +114,25 @@ submit_tracked() (
   git archive "HEAD:$component" | tar -xf - -C "$archive"
   gcloud builds submit "$archive" --project="$project" "$@"
 )
+# Build before the outage when possible. Reject retagged or unrelated builds.
+release_image() {
+  local component=$1 image=$2 build=${OW_BUILD_ID:-} digest built
+  shift 2
+  if [[ -z $build ]]; then
+    submit_tracked "$component" "$@" >&2 || fail "build failed"
+  else
+    [[ $build =~ ^[0-9a-f-]{36}$ ]] || fail "invalid build ID"
+    built=$(gcloud builds describe "$build" --project="$project" --format=json |
+      jq -er --arg image "$image" 'select(.status=="SUCCESS" and .images==[$image]) |
+        [.results.images[] | select(.name==$image)] | select(length==1) | .[0].digest') ||
+      fail "no successful build for this commit"
+  fi
+  digest=$(gcloud artifacts docker images describe "$image" --project="$project" \
+    --format='value(image_summary.digest)') || fail "image unavailable"
+  [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "build digest not found"
+  [[ -z $build || $built == "$digest" ]] || fail "registry tag changed since build"
+  echo "${image%:*}@$digest"
+}
 check_backup() {
   : "${OW_BACKUP_DIR:?path to the encrypted OW snapshot and successful restore receipt}"
   : "${OW_BACKUP_ID:?Cloud SQL on-demand backup ID for the current stage}"
