@@ -50,6 +50,12 @@ export OW_ISOLATED_RESTORE=yes
 expect_stop bash recovery.sh rehearse "$dir/archive"
 PGHOST="$dir/dst" bash recovery.sh rehearse "$dir/archive"
 test -s "$dir/archive/rehearsal.ok"
+# Simulate two stage snapshots restored in the same second.
+date() { echo 20261216000000; }
+export -f date
+PGHOST="$dir/dst" bash recovery.sh rehearse "$dir/archive"
+PGHOST="$dir/dst" bash recovery.sh rehearse "$dir/archive"
+unset -f date
 echo corrupted >>"$dir/archive/open_wearables.dump.gpg"
 expect_stop env PGHOST="$dir/dst" bash recovery.sh rehearse "$dir/archive"
 sql <<'SQL'
