@@ -358,11 +358,7 @@ class Withings247Data(Base247DataTemplate):
         rows = activity_sync.merge_days(batches, now)
         # A concurrent change can land between the incremental and calendar calls. Only
         # the incremental stream can acknowledge a modification across *all* dates.
-        modified = max(
-            (row["modified"] for row in changes if row.get("brand") not in (18, "18")),
-            default=0,
-        )
-        cursor = max(state.modified or 0, modified) or None
+        cursor = max(state.modified or 0, activity_sync.acknowledged(changes, rows)) or None
         samples = self.normalize_activity(rows, user_id, state.connection_id)
         if sum(sample.series_type.value in activity_sync.CORE for sample in samples) != 3 * len(rows):
             raise WithingsAPIError(None, "incomplete_daily_activity")

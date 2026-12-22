@@ -68,8 +68,14 @@ not expand intraday, sleep or body measurement requests.
 
 The connector keeps the newest Withings snapshot per local date, ignoring external tracker echoes. It verifies
 steps, distance and active energy before committing the checkpoint with the totals. A provider omission does not
-delete stored data. Invalid pages, conflicting snapshots, duplicate stored totals and failed writes leave the
-checkpoint unchanged for retry. A successful empty check is a heartbeat, not a zero-activity day.
+delete stored data. Invalid pages and failed writes leave the checkpoint unchanged for retry. A successful empty
+check is a heartbeat, not a zero-activity day.
+
+One problem day does not hold back the others. An invalid row, conflicting snapshots, a day already stored twice,
+or a day whose local midnight moved (for example after travel) is set aside: its stored totals stay as they were,
+an `activity_integrity` alert is logged, and the remaining days are saved. The calendar audits check that day
+again while it is inside their window. If no row in a reply is usable, the pull fails and is retried.
+
 Explicit date-range imports and historical pulls do not advance the live cursor.
 
 Apply Alembic revision `84d602a53cfe` before starting the updated worker. Check logs for
