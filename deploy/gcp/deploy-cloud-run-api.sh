@@ -18,7 +18,7 @@ check_backup
 if [[ $stage == 2 ]]; then
   bash deploy/gcp/check-backfill.sh
 fi
-env_updates="^|^OUTGOING_WEBHOOKS_ENABLED=false|TELEMETRY_ENABLED=false"
+env_updates="^|^OUTGOING_WEBHOOKS_ENABLED=false|TELEMETRY_ENABLED=false|INLINE_PULL_SYNC=true|PULL_SYNC_LOOKBACK=2d"
 if [[ $stage == 2 ]]; then
   current=$(jq -r '[.spec.template.spec.containers[0].env[] | select(.name=="OAUTH_REDIRECT_ALLOWLIST") | .value][0] // ""' <<<"$api_state")
   defaults='openwearables://oauth/callback,santuaricore://dispositivos,santuaricore:///dispositivos,sandtuarihcdiagnostic://dispositivos,sandtuarihcdiagnostic:///dispositivos,sandtuarihcpreview://dispositivos,sandtuarihcpreview:///dispositivos'

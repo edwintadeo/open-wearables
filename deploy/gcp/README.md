@@ -96,6 +96,39 @@ jobs, provider callbacks and error logs. Traffic changes alone do not stop worke
   Beat writes its local schedule under `/home/ow`; no write access to application
   or dependency directories, new IAM grants or persistent volumes are needed.
 
+## Reading providers only on demand
+
+`on-demand.sh` keeps the worker and beat at zero instances, so nothing reads a provider
+until someone asks. It needs an API deployed from the same commit: that deploy sets
+`INLINE_PULL_SYNC=true`, which runs requested pulls and the first pull after connecting
+inside the API, and `PULL_SYNC_LOOKBACK=2d`, which picks up measurements that reached the
+provider after the previous read.
+
+| Command | Effect |
+| --- | --- |
+| `bash deploy/gcp/on-demand.sh` | Read-only checks and the current scaling of both services |
+| `... --apply` | Creates or refreshes the job `open-wearables-daily`, runs it once, schedules it daily, then scales both services to zero |
+| `... --restore` | Returns both services to automatic scaling and pauses the schedule; hourly pulls resume |
+
+`--apply` and `--restore` need `OW_APPROVED_SHA`, a clean tree and
+`OW_MAINTENANCE=on-demand`. `--apply` also needs `OW_SCHEDULER_SA`, a service account
+holding `roles/run.invoker` on the job; the script never changes IAM and stops with the
+missing grant. It scales nothing down unless the job has just succeeded.
+`OW_DAILY_SCHEDULE` changes the time (default 04:17, Europe/Madrid).
+
+The job starts a temporary worker, runs what is queued plus beat's upkeep, and stops when
+nothing is left, after 20 minutes at most. It never queues the hourly pull. What waits for
+it: Health Connect and other SDK uploads, provider webhooks, Garmin backfills, historical
+pulls started from the portal, and the copy of a pull for a second profile sharing the same
+provider account.
+
+The API must keep one instance and CPU always allocated, as it does now: a pull continues
+after its response is sent. Run `--apply` again after every upgrade, since the job keeps the
+image it was created with. Stop the schedule during an upgrade, like beat.
+Companion's own cache refresh is a separate scheduled job; it reads Open Wearables, not the
+provider, and is not changed here.
+Test the switch without cloud access with `bash deploy/gcp/test-on-demand.sh`.
+
 ## Recovery
 
 Stop all OW writers, workers and scheduled jobs. Never restore the shared instance

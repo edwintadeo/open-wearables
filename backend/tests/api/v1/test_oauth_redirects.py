@@ -139,6 +139,28 @@ class TestCallbackRedirects:
         assert response.status_code == 303
         assert response.headers["location"] == f"{APP_CALLBACK}?provider=garmin&status=success"
 
+    def test_first_pull_runs_in_the_api_without_a_worker(self, client: TestClient, db: Session) -> None:
+        user = UserFactory()
+        done = OAuthState(user_id=user.id, provider="withings", redirect_uri=APP_CALLBACK)
+
+        with (
+            patch.object(settings, "inline_pull_sync", True),
+            patch(
+                "app.services.providers.templates.base_oauth.BaseOAuthTemplate.handle_callback",
+                autospec=True,
+                return_value=done,
+            ),
+            patch("app.api.routes.v1.oauth.sync_vendor_data", autospec=True) as pull,
+        ):
+            response = client.get(
+                "/api/v1/oauth/withings/callback", params={"state": "s", "code": "c"}, follow_redirects=False
+            )
+
+        assert response.status_code == 303
+        pull.delay.assert_not_called()
+        assert pull.call_args.kwargs["user_id"] == str(user.id)
+        assert pull.call_args.kwargs["is_historical"] is True
+
     def test_unknown_state_without_redirect_ends_on_the_error_page(self, client: TestClient, db: Session) -> None:
         response = client.get(
             "/api/v1/oauth/garmin/callback", params={"state": "unknown", "code": "c"}, follow_redirects=False

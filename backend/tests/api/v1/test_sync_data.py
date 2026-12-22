@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.repositories.data_point_series_repository import WriteCounts
 from app.schemas.auth import ConnectionStatus
 from app.services.providers.base_strategy import BaseProviderStrategy, HistoricalSyncResult
@@ -134,6 +135,27 @@ class TestSyncDataEndpoint:
         call_kwargs = mock_celery_task.delay.call_args[1]
         assert call_kwargs["providers"] == ["garmin"]
         assert call_kwargs["user_id"] == str(user.id)
+
+    def test_requested_pull_runs_in_the_api_without_a_worker(
+        self, mocker: MockerFixture, client: TestClient, db: Session
+    ) -> None:
+        mocker.patch.object(settings, "inline_pull_sync", True)
+        task = mocker.patch("app.api.routes.v1.sync_data.sync_vendor_data", autospec=True)
+        user = UserFactory()
+        UserConnectionFactory(user=user, provider="withings", status=ConnectionStatus.ACTIVE)
+
+        response = client.post(
+            f"/api/v1/providers/withings/users/{user.id}/sync",
+            headers={"X-Open-Wearables-API-Key": ApiKeyFactory().plain_key},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["async"] is True
+        assert response.json()["task_id"]
+        task.delay.assert_not_called()
+        task.assert_called_once_with(
+            user_id=str(user.id), start_date=None, end_date=None, providers=["withings"], is_historical=False
+        )
 
     def test_sync_garmin_unauthorized(self, client: TestClient, db: Session) -> None:
         """Test that missing API key returns 401."""

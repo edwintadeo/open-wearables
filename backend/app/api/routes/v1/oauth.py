@@ -3,12 +3,13 @@ from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 
 from app.config import settings
 from app.constants.provider_urls import from_url_slug
 from app.database import DbSession
+from app.integrations.celery.pull_dispatch import dispatch_pull_sync
 from app.integrations.celery.tasks import start_garmin_full_backfill, sync_vendor_data
 from app.schemas.enums import ProviderName
 from app.schemas.model_crud.credentials import AuthorizationURLResponse
@@ -110,6 +111,7 @@ def probe_oauth_callback(provider: str) -> None:
 def oauth_callback(
     provider: str,
     db: DbSession,
+    background: BackgroundTasks,
     code: Annotated[str | None, Query(description="Authorization code from provider")] = None,
     state: Annotated[str | None, Query(description="State parameter for CSRF protection")] = None,
     error: Annotated[str | None, Query()] = None,
@@ -160,7 +162,9 @@ def oauth_callback(
             start_date = user_connection_service.historical_start_on_connect(
                 db, oauth_state.user_id, provider_name.value, previous_synced_at, days=90
             )
-            sync_vendor_data.delay(
+            dispatch_pull_sync(
+                sync_vendor_data,
+                background,
                 user_id=str(oauth_state.user_id),
                 start_date=start_date.isoformat(),
                 end_date=now.isoformat(),
