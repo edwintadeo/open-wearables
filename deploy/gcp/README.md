@@ -116,6 +116,10 @@ holding `roles/run.invoker` on the job; the script never changes IAM and stops w
 missing grant. It scales nothing down unless the job has just succeeded.
 `OW_DAILY_SCHEDULE` changes the time (default 04:17, Europe/Madrid).
 
+Before `--apply`, deploy the Companion version with "Actualizar ahora", confirm that a
+read works, and set `OPEN_WEARABLES_ON_DEMAND=true` there. Otherwise patients have no way
+to request a read, and Companion reports a stalled connection after 3 hours without one.
+
 The job starts a temporary worker, runs what is queued plus beat's upkeep, and stops when
 nothing is left, after 20 minutes at most. It never queues the hourly pull. What waits for
 it: Health Connect and other SDK uploads, provider webhooks, Garmin backfills, historical
