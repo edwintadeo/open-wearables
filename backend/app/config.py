@@ -143,6 +143,9 @@ class Settings(BaseSettings):
     # Pre-0.4.2 behaviour. Set to false once your integration calls /sync/historical explicitly.
     # Will default to false in a future release.
     historical_sync_on_connect: bool = True
+    # Run requested pulls (POST .../sync and the first one after connecting) in the API process, for
+    # deployments that keep no worker running. The process needs CPU after it has sent the response.
+    inline_pull_sync: bool = False
 
     # Per-request timeout for provider API calls (connect/read/write/pool alike).
     provider_request_timeout_seconds: float = Field(30.0, gt=0, le=300)

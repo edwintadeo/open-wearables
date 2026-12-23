@@ -28,13 +28,14 @@ for module in (\"app.main\", \"celery\"):
     assert cache.is_file() and not os.access(cache, os.W_OK), cache
 "
 '
-for role in worker beat; do
+for role in worker beat daily; do
   script="scripts/start/cloud-run-$role.sh"
   if rejection=$(docker run --rm --network none --user 0:0 "$image" "$script" 2>&1); then
     echo "Root rejection did not return a failure" >&2
     exit 1
   fi
   [[ $rejection == *"Refusing unexpected Cloud Run identity"* ]]
+  [[ $role != daily ]] || continue
   docker run -d --name "$prefix-$role" "${opts[@]}" "$image" "$script" >/dev/null
 done
 for attempt in {1..30}; do

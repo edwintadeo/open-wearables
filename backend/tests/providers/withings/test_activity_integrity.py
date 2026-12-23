@@ -111,7 +111,7 @@ def test_alerts_and_tie_breaks(mocker: MockerFixture) -> None:
     alarm.assert_called_once_with("duplicate_snapshot", 1)
     with pytest.raises(ProviderError):
         activity_sync.merge_days([[row()], [row(steps=0)]], NOW)
-    alarm.assert_called_with("conflicting_snapshots")
+    alarm.assert_called_with("conflicting_snapshots", 1)
     for invalid in [{"modified": None}, {"distance": None}, {"timezone": "Bad/Zone"}, {"modified": STAMP + 5000}]:
         with pytest.raises(ProviderError):
             activity_sync.merge_days([[row() | invalid]], NOW)
@@ -130,10 +130,11 @@ def test_stale_worker_and_missing_source_never_overwrite(
     with pytest.raises(ConflictError):
         activity_sync.persist(db, user, stale, NOW + timedelta(minutes=1), 0, STAMP + 1, [])
     db.rollback()
-    with pytest.raises(ConflictError):
-        handler._live_activity(db, user, NOW + timedelta(days=1))
-    db.rollback()
-    assert repo.checkpoint(db, user, "withings").succeeded == NOW
+    alarm = mocker.patch.object(activity_sync, "alert")
+    handler._live_activity(db, user, NOW + timedelta(days=1))
+    alarm.assert_called_once_with("absent_at_provider", 1)
+    assert repo.checkpoint(db, user, "withings").succeeded == NOW + timedelta(days=1)
+    assert db.query(SeriesAggregate).filter_by(sum=1200).count() == 1
     assert db.query(SeriesAggregate).count() == 3
 
 
@@ -262,25 +263,84 @@ def test_duplicate_storage_and_midnight_are_not_summed(
     db: Session, mocker: MockerFixture, handler: Withings247Data
 ) -> None:
     user = connected().user_id
+    moved = row(steps=1500, modified=STAMP + 60) | {"timezone": "America/New_York"}
     mocker.patch(
         RPC,
         side_effect=[
             {"activities": [row()]},
             {"activities": []},
-            {"activities": [row() | {"timezone": "America/New_York"}]},
-            {"activities": [row()]},
+            {"activities": [moved]},
+            {"activities": [row(steps=1700, modified=STAMP + 120)]},
         ],
     )
+    alarm = mocker.patch.object(activity_sync, "alert")
     handler._live_activity(db, user, NOW)
-    with pytest.raises(ConflictError):
-        handler._live_activity(db, user, NOW + timedelta(hours=1))
-    db.rollback()
-    stored = db.query(SeriesAggregate).first()
-    assert stored
+    handler._live_activity(db, user, NOW + timedelta(hours=1))
+    alarm.assert_called_once_with("local_midnight_changed", 1)
+    stored = db.query(SeriesAggregate).filter_by(sum=1200).one()
+    assert db.query(SeriesAggregate).count() == 3
     stored.count = 2
     db.commit()
-    with pytest.raises(ConflictError):
-        handler._live_activity(db, user, NOW + timedelta(hours=2))
-    db.rollback()
-    assert repo.checkpoint(db, user, "withings").succeeded == NOW
+    alarm.reset_mock()
+    handler._live_activity(db, user, NOW + timedelta(hours=2))
+    alarm.assert_called_once_with("duplicate_stored_day", 1)
+    assert db.query(SeriesAggregate).filter_by(sum=1700).count() == 0
     assert db.query(SeriesAggregate).count() == 3
+
+
+def test_unusable_row_is_not_acknowledged(db: Session, mocker: MockerFixture, handler: Withings247Data) -> None:
+    user = connected().user_id
+    future = row("2026-10-24", modified=STAMP + 90_000)
+    mocker.patch(RPC, side_effect=[{"activities": [future, row()]}, {"activities": []}])
+    alarm = mocker.patch.object(activity_sync, "alert")
+    handler._live_activity(db, user, NOW)
+    alarm.assert_called_once_with("invalid_activity", 1)
+    assert repo.checkpoint(db, user, "withings").modified == STAMP
+    assert db.query(SeriesAggregate).count() == 3
+
+
+def test_later_snapshot_settles_a_conflict(mocker: MockerFixture) -> None:
+    alarm = mocker.patch.object(activity_sync, "alert")
+    other, newer = row("2026-10-24"), row(steps=1300, modified=STAMP + 5)
+    assert activity_sync.merge_days([[row(), other], [row(steps=0)]], NOW) == [other]
+    alarm.assert_called_once_with("conflicting_snapshots", 1)
+    alarm.reset_mock()
+    assert activity_sync.merge_days([[row()], [row(steps=0), newer]], NOW) == [newer]
+    alarm.assert_called_once_with("duplicate_snapshot", 1)
+
+
+@pytest.mark.parametrize("problem", ["timezone", "omitted", "incomplete"])
+def test_one_bad_day_does_not_stop_the_following_days(
+    db: Session, mocker: MockerFixture, handler: Withings247Data, problem: str
+) -> None:
+    """Replays 40 daily pulls against a provider that honours both filters."""
+    user = connected().user_id
+    remote: dict[str, dict[str, Any]] = {}
+
+    def report(at: datetime, steps: int = 1000) -> dict[str, Any]:
+        entry = row(at.date().isoformat(), steps=steps, modified=int(at.timestamp()) - 60)
+        remote[entry["date"]] = entry
+        return entry
+
+    def reply(*_: Any, params: dict[str, Any], **__: Any) -> dict[str, Any]:
+        if "lastupdate" in params:
+            found = [r for r in remote.values() if r["modified"] >= params["lastupdate"]]
+        else:
+            found = [r for day, r in remote.items() if params["startdateymd"] <= day <= params["enddateymd"]]
+        return {"activities": [dict(r) for r in found]}
+
+    mocker.patch(RPC, side_effect=reply)
+    bad = report(NOW)
+    handler._live_activity(db, user, NOW)
+    if problem == "omitted":
+        del remote[bad["date"]]
+    else:
+        bad |= {"steps": 1500, "modified": bad["modified"] + 3600}
+        bad |= {"timezone": "America/New_York"} if problem == "timezone" else {"calories": None}
+    for offset in range(1, 41):
+        now = NOW + timedelta(days=offset)
+        report(now)
+        handler._live_activity(db, user, now)
+    days = {NOW.date() + timedelta(days=offset) for offset in range(41)}
+    totals = {t.day: t.total for t in repo.stored_days(db, user, "withings", {"steps"}, days)}
+    assert totals == dict.fromkeys(days, 1000)

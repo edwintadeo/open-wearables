@@ -68,6 +68,7 @@ jobs:
       - run: docker build -t ow-runtime-test backend
       - run: bash deploy/gcp/test-runtime.sh ow-runtime-test
       - run: bash deploy/gcp/test-upgrade.sh
+      - run: bash deploy/gcp/test-on-demand.sh
 
   backend-code-quality:
     needs: changes

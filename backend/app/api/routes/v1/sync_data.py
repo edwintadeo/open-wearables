@@ -3,9 +3,10 @@ from enum import Enum
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Path, Query, status
 
 from app.database import DbSession
+from app.integrations.celery.pull_dispatch import dispatch_pull_sync
 from app.integrations.celery.tasks import (
     get_garmin_backfill_status,
     sync_vendor_data,
@@ -22,15 +23,18 @@ DEFAULT_HISTORICAL_DAYS = 90
 
 
 def _queue_pull_sync(
+    background: BackgroundTasks,
     user_id: UUID,
     provider_value: str,
     start_date: str | None,
     end_date: str | None,
     *,
     is_historical: bool = False,
-) -> Any:
-    """Enqueue a pull-API sync task and return the Celery AsyncResult."""
-    return sync_vendor_data.delay(
+) -> str:
+    """Start a pull-API sync and return its task id."""
+    return dispatch_pull_sync(
+        sync_vendor_data,
+        background,
         user_id=str(user_id),
         start_date=start_date,
         end_date=end_date,
@@ -52,6 +56,7 @@ def sync_user_data(
     provider: Annotated[ProviderName, Path(description="Data provider")],
     user_id: UUID,
     db: DbSession,
+    background: BackgroundTasks,
     _api_key: ApiKeyDep,
     # Data type selection
     data_type: Annotated[
@@ -144,11 +149,11 @@ def sync_user_data(
         elif summary_start_time:
             start_date_iso = summary_start_time
 
-        task = _queue_pull_sync(user_id, provider.value, start_date_iso, summary_end_time)
+        task_id = _queue_pull_sync(background, user_id, provider.value, start_date_iso, summary_end_time)
         return SyncQueuedResponse(
             success=True,
             is_async=True,
-            task_id=task.id,
+            task_id=task_id,
             message=f"Sync task queued for {provider.value}. Check task status for results.",
         )
 
